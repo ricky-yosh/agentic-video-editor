@@ -1,0 +1,21 @@
+[package]
+name = "ave-frontend"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+ave = { path = ".." }
+rune = { git = "https://github.com/anomalyco/rune", rev = "f6aafa913ecefbacfd0c86498566ae776742441e", features = ["tooling"] }
+
+# Cargo does not inherit Rune's patches. Keep every patch at the same revision as `rune`.
+[patch.crates-io]
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "f6aafa913ecefbacfd0c86498566ae776742441e" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "f6aafa913ecefbacfd0c86498566ae776742441e" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "f6aafa913ecefbacfd0c86498566ae776742441e" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "f6aafa913ecefbacfd0c86498566ae776742441e" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "f6aafa913ecefbacfd0c86498566ae776742441e" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "f6aafa913ecefbacfd0c86498566ae776742441e" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "f6aafa913ecefbacfd0c86498566ae776742441e" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "f6aafa913ecefbacfd0c86498566ae776742441e" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "f6aafa913ecefbacfd0c86498566ae776742441e" }

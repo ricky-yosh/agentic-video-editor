@@ -1,0 +1,61 @@
+#!/bin/bash
+
+set -eu
+bin_dir="$(cd -- "$(dirname -- "$0")" && pwd)"
+export PATH="/opt/homebrew/bin:/usr/local/bin:${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}"
+work="$(/usr/bin/mktemp -d /tmp/ave-app.XXXXXX)"
+export AVE_SOCKET="$work/ave.sock"
+backend_pid=
+frontend_pid=
+
+cleanup() {
+    if [[ -n "$frontend_pid" ]]; then
+        kill "$frontend_pid" 2>/dev/null || true
+        wait "$frontend_pid" 2>/dev/null || true
+    fi
+    if [[ -n "$backend_pid" ]]; then
+        kill "$backend_pid" 2>/dev/null || true
+        wait "$backend_pid" 2>/dev/null || true
+    fi
+    rm -f -- "$AVE_SOCKET" "$work/backend.log"
+    rmdir -- "$work" 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM HUP
+
+fail() {
+    printf '%s\n' "$1" >&2
+    if [[ $# -eq 1 ]]; then
+        /usr/bin/osascript -e 'on run argv' -e 'display alert "AVE could not start" message (item 1 of argv)' -e 'end run' "$1" >/dev/null 2>&1 || true
+    fi
+    exit 1
+}
+
+launch_error() {
+    if [[ "$interactive" = true ]]; then
+        fail "$1"
+    else
+        fail "$1" no-dialog
+    fi
+}
+
+interactive=false
+if [[ $# -eq 0 ]]; then interactive=true; fi
+project="$(cat "$bin_dir/../Resources/project-path")"
+"$bin_dir/ave-backend" serve --discover >"$work/backend.log" 2>&1 &
+backend_pid=$!
+for ((attempt = 0; attempt < 200; attempt++)); do
+    if [[ -S "$AVE_SOCKET" ]]; then break; fi
+    if ! kill -0 "$backend_pid" 2>/dev/null; then break; fi
+    sleep .025
+done
+if [[ ! -S "$AVE_SOCKET" ]]; then
+    launch_error "The backend did not start. $(cat "$work/backend.log")"
+fi
+if ! result="$("$bin_dir/ave-backend" open "$project" 2>&1)"; then
+    launch_error "The trailer could not be opened. $result"
+fi
+"$bin_dir/ave-frontend" "$@" &
+frontend_pid=$!
+wait "$frontend_pid"
+frontend_pid=
