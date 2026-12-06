@@ -170,7 +170,10 @@ fn selects_live_sessions_and_rejects_stale_or_reused_sockets() {
 
 #[test]
 fn discovers_and_selects_an_empty_backend() {
-    let home = tempfile::tempdir().expect("private test home");
+    let home = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .expect("private test home and socket directory");
     let home = home.path().canonicalize().unwrap();
     let socket = home.join("blank.sock");
     let _server = Server {
