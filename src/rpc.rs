@@ -15,7 +15,10 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::jobs::{JobError, JobInfo, JobManager};
-use crate::model::{Editor, Project, TrackKind};
+use crate::model::{ClipEdge, Editor, Project, TrackKind, resolve_source, validate_import_paths};
+pub use crate::model::{MAX_IMPORT_PATH_BYTES, MAX_IMPORT_PATHS, MediaInfo};
+use crate::render;
+pub use crate::render::Thumbnail;
 use crate::session::{Registration, SessionInfo};
 use crate::settings::{RenderSettings, SettingsPatch};
 use crate::title::{TitlePatch, TitleSpec};
@@ -26,6 +29,14 @@ const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum time the client waits between reads while receiving a response.
 pub const RESPONSE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Maximum supported number of uniformly distributed waveform peak bins.
+pub const WAVEFORM_MAX_BINS: usize = 512;
+/// Maximum time to wait for an individual waveform response.
+pub const WAVEFORM_RESPONSE_TIMEOUT: Duration = Duration::from_secs(6);
+/// Maximum time the client waits for each media preflight or batch append response.
+pub const IMPORT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum time the client waits for a representative source frame response.
+pub const THUMBNAIL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Returns the AVE socket path, with an optional `AVE_SOCKET` override.
 pub fn default_socket() -> PathBuf {
@@ -49,13 +60,37 @@ pub struct Client {
 pub struct TimelineSnapshot {
     /// The active project's timeline data.
     pub project: Project,
+    /// Canonical active project path, when supplied by the backend.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    /// Opaque document activation identity; stable across edits, changes on switching documents.
+    #[serde(default)]
+    pub document_id: Option<String>,
     /// An opaque token that changes when the backend or active timeline changes.
     pub revision: String,
+    #[serde(default)]
+    pub can_undo: bool,
+    #[serde(default)]
+    pub can_redo: bool,
 }
 
 /// An edit to apply to the active project's timeline.
 #[derive(Debug, Clone)]
 pub enum TimelineEdit {
+    /// Append imported media to a track.
+    AppendClip { path: PathBuf, track_id: u64 },
+    /// Append a bounded batch of sources, in order, as one atomic edit.
+    AppendClips { paths: Vec<PathBuf>, track_id: u64 },
+    /// Replace a clip source without modifying its trim or placement.
+    RelinkClip { clip_id: u64, path: PathBuf },
+    /// Change a clip audio gain or mute state.
+    SetClipAudio {
+        clip_id: u64,
+        gain_percent: Option<u16>,
+        muted: Option<bool>,
+    },
+    /// Change a track mute state.
+    SetTrackMute { track_id: u64, muted: bool },
     /// Change the project's default render settings.
     SetSettings {
         /// Settings to replace while preserving omitted fields.
@@ -70,6 +105,16 @@ pub enum TimelineEdit {
         /// Exclusive end in the source media.
         source_out_ms: u64,
     },
+    /// Trim a single timeline edge, retaining the opposite edge.
+    TrimEdge {
+        clip_id: u64,
+        edge: ClipEdge,
+        time_ms: u64,
+    },
+    /// Split one clip at a timeline millisecond.
+    SplitClip { clip_id: u64, time_ms: u64 },
+    /// Remove a clip and attached transitions without deleting source media.
+    RemoveClip { clip_id: u64 },
     /// Move a clip to a final index on the timeline.
     Reorder {
         /// The stable clip identifier.
@@ -82,6 +127,8 @@ pub enum TimelineEdit {
         /// Whether the track contributes video as well as audio.
         kind: TrackKind,
     },
+    /// Remove an empty non-primary track.
+    RemoveTrack { track_id: u64 },
     /// Move a track to a final index in the bottom-to-top order.
     ReorderTrack {
         /// The stable track identifier.
@@ -136,6 +183,8 @@ pub enum TimelineEdit {
     },
     /// Undo the most recent successful timeline change in the active session.
     Undo,
+    /// Reapply the most recently undone timeline edit.
+    Redo,
 }
 
 /// A local transport, protocol, or server error.
@@ -204,6 +253,12 @@ impl Client {
         }
     }
 
+    /// Pins a copy of this client to a verified backend identity.
+    /// This prevents status/cancel requests from targeting reused job IDs after restart.
+    pub fn pinned_to(&self, session: String) -> Self {
+        Self::for_session(self.socket.clone(), session)
+    }
+
     /// Creates and activates a project file.
     ///
     /// # Errors
@@ -220,12 +275,128 @@ impl Client {
         self.call("project.open", self.path_params(path)?)
     }
 
+    /// Closes the active project, optionally checking the displayed revision.
+    pub fn close_project(
+        &self,
+        expected_revision: Option<&str>,
+    ) -> Result<SessionInfo, ClientError> {
+        self.call(
+            "project.close",
+            json!({ "expected_revision": expected_revision }),
+        )
+    }
+
+    /// Creates or opens a project and returns its canonical path and revision in one response.
+    pub fn activate_project(
+        &self,
+        path: &Path,
+        create: bool,
+        expected_revision: Option<&str>,
+    ) -> Result<TimelineSnapshot, ClientError> {
+        self.call(
+            if create {
+                "project.createSnapshot"
+            } else {
+                "project.openSnapshot"
+            },
+            json!({ "path": self.absolute_path(path)?, "expected_revision": expected_revision }),
+        )
+    }
+
+    /// Saves a copy at a new path and activates it, optionally checking the revision.
+    pub fn save_as(
+        &self,
+        path: &Path,
+        expected_revision: Option<&str>,
+    ) -> Result<TimelineSnapshot, ClientError> {
+        self.call(
+            "project.saveAs",
+            json!({ "path": self.absolute_path(path)?, "expected_revision": expected_revision }),
+        )
+    }
+
     /// Imports video and appends it to the active project's timeline.
     ///
     /// # Errors
     /// Returns an error if the path or the RPC request fails.
     pub fn add_clip(&self, path: &Path) -> Result<Project, ClientError> {
         self.call("timeline.addClip", self.path_params(path)?)
+    }
+
+    /// Inspect a local media source without editing the timeline.
+    ///
+    /// The backend requires an active project and can check its revision. Probing
+    /// each source is bounded to five seconds. Returned path is canonical.
+    pub fn inspect_media(
+        &self,
+        path: &Path,
+        expected_revision: Option<&str>,
+    ) -> Result<MediaInfo, ClientError> {
+        self.inspect_media_with_timeout(path, expected_revision, IMPORT_RESPONSE_TIMEOUT)
+    }
+
+    /// Inspect a source with a caller-supplied remaining response wait budget.
+    ///
+    /// The wait is capped at the regular import response timeout. An exhausted
+    /// budget returns without sending a request. The backend's own probe cap
+    /// remains five seconds even if the client stops waiting sooner.
+    pub fn inspect_media_with_timeout(
+        &self,
+        path: &Path,
+        expected_revision: Option<&str>,
+        timeout: Duration,
+    ) -> Result<MediaInfo, ClientError> {
+        if timeout.is_zero() {
+            return Err(ClientError::Io {
+                operation: "inspect",
+                path: path.to_owned(),
+                source: io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "media inspection budget exhausted",
+                ),
+            });
+        }
+        let path = self.absolute_path(path)?;
+        if serde_json::to_vec(&[&path])?.len() > MAX_IMPORT_PATH_BYTES {
+            return Err(ClientError::Server {
+                code: -32602,
+                message: "Media path exceeds the 48 KiB limit".into(),
+            });
+        }
+        self.call_with_timeout(
+            "media.inspect",
+            json!({ "path": path, "expected_revision": expected_revision }),
+            timeout.min(IMPORT_RESPONSE_TIMEOUT),
+        )
+    }
+
+    /// Decode a representative source-video frame without changing the timeline.
+    ///
+    /// Returns a fixed 320×180 aspect-fit RGBA frame, or `None` for sources
+    /// without moving video or times with no remaining frame. The backend
+    /// limits probing and extraction to four seconds total.
+    pub fn thumbnail(
+        &self,
+        path: &Path,
+        time_ms: u64,
+        expected_revision: Option<&str>,
+    ) -> Result<Option<Thumbnail>, ClientError> {
+        let path = self.absolute_path(path)?;
+        if serde_json::to_vec(&[&path])?.len() > MAX_IMPORT_PATH_BYTES {
+            return Err(ClientError::Server {
+                code: -32602,
+                message: "Media path exceeds the 48 KiB limit".into(),
+            });
+        }
+        let result: Option<Thumbnail> = self.call_with_timeout(
+            "media.thumbnail",
+            json!({ "path": path, "time_ms": time_ms, "expected_revision": expected_revision }),
+            THUMBNAIL_RESPONSE_TIMEOUT,
+        )?;
+        if result.as_ref().is_some_and(|thumbnail| !thumbnail.valid()) {
+            return Err(ClientError::Protocol);
+        }
+        Ok(result)
     }
 
     /// Imports media at an explicit timeline position on a track.
@@ -254,6 +425,24 @@ impl Client {
     /// Returns an error if the RPC request fails or there is no active project.
     pub fn timeline(&self) -> Result<Project, ClientError> {
         self.call("timeline.inspect", json!({}))
+    }
+
+    /// Reads source audio peaks for the clip's selected range, ignoring gain and mute.
+    ///
+    /// Accepts 1–512 bins and selected ranges up to 10 minutes. Peaks are normalized
+    /// to 0–1; `None` indicates a source with no audio stream. Source probing and
+    /// extraction share a three-second backend budget. This does not edit the timeline.
+    pub fn waveform(
+        &self,
+        clip_id: u64,
+        bins: usize,
+        expected_revision: Option<&str>,
+    ) -> Result<Option<Vec<f32>>, ClientError> {
+        self.call_with_timeout(
+            "timeline.waveform",
+            json!({"clip_id": clip_id, "bins": bins, "expected_revision": expected_revision}),
+            WAVEFORM_RESPONSE_TIMEOUT,
+        )
     }
 
     /// Retrieves the active project's default render settings.
@@ -294,6 +483,48 @@ impl Client {
         expected_revision: Option<&str>,
     ) -> Result<TimelineSnapshot, ClientError> {
         let (method, params) = match edit {
+            TimelineEdit::AppendClip { path, track_id } => (
+                "timeline.appendClip",
+                json!({ "path": self.absolute_path(&path)?, "track_id": track_id, "expected_revision": expected_revision }),
+            ),
+            TimelineEdit::AppendClips { paths, track_id } => {
+                if !(1..=MAX_IMPORT_PATHS).contains(&paths.len()) {
+                    return Err(ClientError::Server {
+                        code: -32602,
+                        message: format!("Expected between 1 and {MAX_IMPORT_PATHS} media paths"),
+                    });
+                }
+                let paths: Vec<_> = paths
+                    .iter()
+                    .map(|path| self.absolute_path(path))
+                    .collect::<Result<_, _>>()?;
+                if serde_json::to_vec(&paths)?.len() > MAX_IMPORT_PATH_BYTES {
+                    return Err(ClientError::Server {
+                        code: -32602,
+                        message: "Media paths exceed the 48 KiB batch limit".into(),
+                    });
+                }
+                (
+                    "timeline.appendClips",
+                    json!({ "paths": paths, "track_id": track_id, "expected_revision": expected_revision }),
+                )
+            }
+            TimelineEdit::RelinkClip { clip_id, path } => (
+                "timeline.relinkClip",
+                json!({ "clip_id": clip_id, "path": self.absolute_path(&path)?, "expected_revision": expected_revision }),
+            ),
+            TimelineEdit::SetClipAudio {
+                clip_id,
+                gain_percent,
+                muted,
+            } => (
+                "timeline.setClipAudio",
+                json!({ "clip_id": clip_id, "gain_percent": gain_percent, "muted": muted, "expected_revision": expected_revision }),
+            ),
+            TimelineEdit::SetTrackMute { track_id, muted } => (
+                "track.setMute",
+                json!({ "track_id": track_id, "muted": muted, "expected_revision": expected_revision }),
+            ),
             TimelineEdit::SetSettings { settings } => (
                 "project.setSettings",
                 json!({ "settings": settings, "expected_revision": expected_revision }),
@@ -307,6 +538,22 @@ impl Client {
                 json!({ "clip_id": clip_id, "source_in_ms": source_in_ms, "source_out_ms": source_out_ms,
                     "expected_revision": expected_revision }),
             ),
+            TimelineEdit::TrimEdge {
+                clip_id,
+                edge,
+                time_ms,
+            } => (
+                "timeline.trimEdge",
+                json!({ "clip_id": clip_id, "edge": edge, "time_ms": time_ms, "expected_revision": expected_revision }),
+            ),
+            TimelineEdit::SplitClip { clip_id, time_ms } => (
+                "timeline.splitClip",
+                json!({ "clip_id": clip_id, "time_ms": time_ms, "expected_revision": expected_revision }),
+            ),
+            TimelineEdit::RemoveClip { clip_id } => (
+                "timeline.removeClip",
+                json!({ "clip_id": clip_id, "expected_revision": expected_revision }),
+            ),
             TimelineEdit::Reorder { clip_id, to_index } => (
                 "timeline.reorder",
                 json!({ "clip_id": clip_id, "to_index": to_index, "expected_revision": expected_revision }),
@@ -314,6 +561,10 @@ impl Client {
             TimelineEdit::AddTrack { kind } => (
                 "track.add",
                 json!({ "kind": kind, "expected_revision": expected_revision }),
+            ),
+            TimelineEdit::RemoveTrack { track_id } => (
+                "track.remove",
+                json!({ "track_id": track_id, "expected_revision": expected_revision }),
             ),
             TimelineEdit::ReorderTrack { track_id, to_index } => (
                 "track.reorder",
@@ -356,12 +607,20 @@ impl Client {
                 "transition.remove",
                 json!({ "transition_id": transition_id, "expected_revision": expected_revision }),
             ),
+            TimelineEdit::Redo => (
+                "timeline.redo",
+                json!({ "expected_revision": expected_revision }),
+            ),
             TimelineEdit::Undo => (
                 "timeline.undo",
                 json!({ "expected_revision": expected_revision }),
             ),
         };
-        self.call(method, params)
+        if method == "timeline.appendClips" {
+            self.call_with_timeout(method, params, IMPORT_RESPONSE_TIMEOUT)
+        } else {
+            self.call(method, params)
+        }
     }
 
     /// Starts a rendered preview of the active timeline.
@@ -675,6 +934,36 @@ fn dispatch_one(request: &Value, backend: &mut Backend) -> Option<Value> {
             path_param(params).and_then(|path| rpc_project(editor.create(path)))
         }
         Some("project.open") => path_param(params).and_then(|path| rpc_project(editor.open(path))),
+        Some("project.saveAs" | "project.createSnapshot" | "project.openSnapshot") => {
+            parse_params::<ProjectPathParams>(params).and_then(|params| {
+                check_revision(
+                    params.expected_revision.as_deref(),
+                    &revision(editor, session),
+                )?;
+                if !params.path.is_absolute() {
+                    return Err((-32602, "Expected an absolute path".to_owned()));
+                }
+                let project = match method {
+                    Some("project.createSnapshot") => editor.create(&params.path),
+                    Some("project.openSnapshot") => editor.open(&params.path),
+                    _ => editor.save_as(&params.path),
+                }
+                .map_err(project_error)?;
+                encode(snapshot(project, editor, session))
+            })
+        }
+        Some("project.close") => parse_params::<RevisionParams>(params).and_then(|params| {
+            check_revision(
+                params.expected_revision.as_deref(),
+                &revision(editor, session),
+            )?;
+            editor.close().map_err(project_error)?;
+            encode(SessionInfo {
+                id: session.clone(),
+                project: None,
+                revision: revision(editor, session),
+            })
+        }),
         Some("project.settings") if params.is_none_or(empty_params) => editor
             .timeline()
             .map_err(project_error)
@@ -692,11 +981,137 @@ fn dispatch_one(request: &Value, backend: &mut Backend) -> Option<Value> {
         Some("timeline.addClip") => {
             path_param(params).and_then(|path| rpc_project(editor.add_clip(path)))
         }
+        Some("timeline.appendClip") => {
+            parse_params::<AppendClipParams>(params).and_then(|params| {
+                if !params.path.is_absolute() {
+                    return Err((-32602, "Expected an absolute path".to_owned()));
+                }
+                apply_edit(
+                    editor,
+                    session,
+                    params.expected_revision.as_deref(),
+                    TimelineEdit::AppendClip {
+                        path: params.path,
+                        track_id: params.track_id,
+                    },
+                )
+            })
+        }
+        Some("media.thumbnail") => parse_params::<ThumbnailParams>(params).and_then(|params| {
+            validate_import_paths(std::slice::from_ref(&params.path))
+                .map_err(|error| (-32602, error.to_string()))?;
+            if params.time_ms > i64::MAX as u64 / 1000 {
+                return Err((-32602, "Thumbnail time exceeds the supported range".into()));
+            }
+            check_revision(
+                params.expected_revision.as_deref(),
+                &revision(editor, session),
+            )?;
+            if editor.active_path().is_none() {
+                return Err((
+                    -32001,
+                    "no active project; create or open a project first".into(),
+                ));
+            }
+            let path = resolve_source(&params.path).map_err(project_error)?;
+            render::thumbnail(&path, params.time_ms)
+                .map_err(|error| (-32003, format!("media {}: {error}", path.display())))
+                .and_then(encode)
+        }),
+        Some("media.inspect") => parse_params::<InspectMediaParams>(params).and_then(|params| {
+            validate_import_paths(std::slice::from_ref(&params.path))
+                .map_err(|error| (-32602, error.to_string()))?;
+            check_revision(
+                params.expected_revision.as_deref(),
+                &revision(editor, session),
+            )?;
+            editor
+                .inspect_media(&params.path)
+                .map_err(project_error)
+                .and_then(encode)
+        }),
+        Some("timeline.appendClips") => {
+            parse_params::<AppendClipsParams>(params).and_then(|params| {
+                validate_import_paths(&params.paths)
+                    .map_err(|error| (-32602, error.to_string()))?;
+                apply_edit(
+                    editor,
+                    session,
+                    params.expected_revision.as_deref(),
+                    TimelineEdit::AppendClips {
+                        paths: params.paths,
+                        track_id: params.track_id,
+                    },
+                )
+            })
+        }
+        Some("timeline.relinkClip") => {
+            parse_params::<RelinkClipParams>(params).and_then(|params| {
+                if !params.path.is_absolute() {
+                    return Err((-32602, "Expected an absolute path".to_owned()));
+                }
+                apply_edit(
+                    editor,
+                    session,
+                    params.expected_revision.as_deref(),
+                    TimelineEdit::RelinkClip {
+                        clip_id: params.clip_id,
+                        path: params.path,
+                    },
+                )
+            })
+        }
+        Some("timeline.setClipAudio") => {
+            parse_params::<ClipAudioParams>(params).and_then(|params| {
+                apply_edit(
+                    editor,
+                    session,
+                    params.expected_revision.as_deref(),
+                    TimelineEdit::SetClipAudio {
+                        clip_id: params.clip_id,
+                        gain_percent: params.gain_percent,
+                        muted: params.muted,
+                    },
+                )
+            })
+        }
+        Some("track.setMute") => parse_params::<TrackMuteParams>(params).and_then(|params| {
+            apply_edit(
+                editor,
+                session,
+                params.expected_revision.as_deref(),
+                TimelineEdit::SetTrackMute {
+                    track_id: params.track_id,
+                    muted: params.muted,
+                },
+            )
+        }),
         Some("timeline.placeClip") => parse_params::<PlaceClipParams>(params)
             .and_then(|params| place_clip(editor, session, params)),
         Some("timeline.inspect") if params.is_none_or(empty_params) => {
             rpc_project(editor.timeline())
         }
+        Some("timeline.waveform") => parse_params::<WaveformParams>(params).and_then(|params| {
+            if !(1..=WAVEFORM_MAX_BINS).contains(&params.bins) {
+                return Err((
+                    -32602,
+                    format!("Expected between 1 and {WAVEFORM_MAX_BINS} waveform bins"),
+                ));
+            }
+            check_revision(
+                params.expected_revision.as_deref(),
+                &revision(editor, session),
+            )?;
+            let project = editor.timeline().map_err(project_error)?;
+            let clip = project
+                .clips
+                .iter()
+                .find(|clip| clip.id == params.clip_id)
+                .ok_or_else(|| (-32004, format!("unknown clip {}", params.clip_id)))?;
+            render::waveform(clip, params.bins)
+                .map_err(|error| (-32003, error.to_string()))
+                .and_then(encode)
+        }),
         Some("timeline.snapshot") if params.is_none_or(empty_params) => editor
             .timeline()
             .map_err(project_error)
@@ -716,6 +1131,41 @@ fn dispatch_one(request: &Value, backend: &mut Backend) -> Option<Value> {
                 },
             )
         }),
+        Some("timeline.trimEdge") => parse_params::<TrimEdgeParams>(params).and_then(|params| {
+            apply_edit(
+                editor,
+                session,
+                params.expected_revision.as_deref(),
+                TimelineEdit::TrimEdge {
+                    clip_id: params.clip_id,
+                    edge: params.edge,
+                    time_ms: params.time_ms,
+                },
+            )
+        }),
+        Some("timeline.splitClip") => parse_params::<SplitClipParams>(params).and_then(|params| {
+            apply_edit(
+                editor,
+                session,
+                params.expected_revision.as_deref(),
+                TimelineEdit::SplitClip {
+                    clip_id: params.clip_id,
+                    time_ms: params.time_ms,
+                },
+            )
+        }),
+        Some("timeline.removeClip") => {
+            parse_params::<RemoveClipParams>(params).and_then(|params| {
+                apply_edit(
+                    editor,
+                    session,
+                    params.expected_revision.as_deref(),
+                    TimelineEdit::RemoveClip {
+                        clip_id: params.clip_id,
+                    },
+                )
+            })
+        }
         Some("timeline.reorder") => parse_params::<ReorderParams>(params).and_then(|params| {
             apply_edit(
                 editor,
@@ -733,6 +1183,16 @@ fn dispatch_one(request: &Value, backend: &mut Backend) -> Option<Value> {
                 session,
                 params.expected_revision.as_deref(),
                 TimelineEdit::AddTrack { kind: params.kind },
+            )
+        }),
+        Some("track.remove") => parse_params::<RemoveTrackParams>(params).and_then(|params| {
+            apply_edit(
+                editor,
+                session,
+                params.expected_revision.as_deref(),
+                TimelineEdit::RemoveTrack {
+                    track_id: params.track_id,
+                },
             )
         }),
         Some("track.reorder") => parse_params::<ReorderTrackParams>(params).and_then(|params| {
@@ -825,14 +1285,20 @@ fn dispatch_one(request: &Value, backend: &mut Backend) -> Option<Value> {
                 )
             })
         }
-        Some("timeline.undo") => parse_params::<RevisionParams>(params).and_then(|params| {
-            apply_edit(
-                editor,
-                session,
-                params.expected_revision.as_deref(),
-                TimelineEdit::Undo,
-            )
-        }),
+        Some("timeline.undo" | "timeline.redo") => {
+            parse_params::<RevisionParams>(params).and_then(|params| {
+                apply_edit(
+                    editor,
+                    session,
+                    params.expected_revision.as_deref(),
+                    if method == Some("timeline.redo") {
+                        TimelineEdit::Redo
+                    } else {
+                        TimelineEdit::Undo
+                    },
+                )
+            })
+        }
         Some("render.preview") => parse_params::<RevisionParams>(params).and_then(|params| {
             start_render(backend, params.expected_revision.as_deref(), None, None)
         }),
@@ -874,10 +1340,105 @@ fn dispatch_one(request: &Value, backend: &mut Backend) -> Option<Value> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct WaveformParams {
+    clip_id: u64,
+    bins: usize,
+    expected_revision: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClipAudioParams {
+    clip_id: u64,
+    gain_percent: Option<u16>,
+    muted: Option<bool>,
+    expected_revision: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrackMuteParams {
+    track_id: u64,
+    muted: bool,
+    expected_revision: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RelinkClipParams {
+    clip_id: u64,
+    path: PathBuf,
+    expected_revision: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ThumbnailParams {
+    path: PathBuf,
+    time_ms: u64,
+    expected_revision: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InspectMediaParams {
+    path: PathBuf,
+    expected_revision: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppendClipsParams {
+    paths: Vec<PathBuf>,
+    track_id: u64,
+    expected_revision: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppendClipParams {
+    path: PathBuf,
+    track_id: u64,
+    expected_revision: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectPathParams {
+    path: PathBuf,
+    expected_revision: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TrimParams {
     clip_id: u64,
     source_in_ms: u64,
     source_out_ms: u64,
+    expected_revision: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrimEdgeParams {
+    clip_id: u64,
+    edge: ClipEdge,
+    time_ms: u64,
+    expected_revision: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SplitClipParams {
+    clip_id: u64,
+    time_ms: u64,
+    expected_revision: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoveClipParams {
+    clip_id: u64,
     expected_revision: Option<String>,
 }
 
@@ -893,6 +1454,13 @@ struct ReorderParams {
 #[serde(deny_unknown_fields)]
 struct AddTrackParams {
     kind: TrackKind,
+    expected_revision: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoveTrackParams {
+    track_id: u64,
     expected_revision: Option<String>,
 }
 
@@ -1014,14 +1582,31 @@ fn apply_edit(
 ) -> Result<Value, (i64, String)> {
     check_revision(expected_revision, &revision(editor, session))?;
     let project = match edit {
+        TimelineEdit::AppendClip { path, track_id } => editor.append_clip(&path, track_id),
+        TimelineEdit::AppendClips { paths, track_id } => editor.append_clips(&paths, track_id),
+        TimelineEdit::RelinkClip { clip_id, path } => editor.relink_clip(clip_id, &path),
         TimelineEdit::SetSettings { settings } => editor.set_settings(settings),
+        TimelineEdit::SetClipAudio {
+            clip_id,
+            gain_percent,
+            muted,
+        } => editor.set_clip_audio(clip_id, gain_percent, muted),
+        TimelineEdit::SetTrackMute { track_id, muted } => editor.set_track_mute(track_id, muted),
         TimelineEdit::Trim {
             clip_id,
             source_in_ms,
             source_out_ms,
         } => editor.trim(clip_id, source_in_ms, source_out_ms),
+        TimelineEdit::TrimEdge {
+            clip_id,
+            edge,
+            time_ms,
+        } => editor.trim_edge(clip_id, edge, time_ms),
+        TimelineEdit::SplitClip { clip_id, time_ms } => editor.split_clip(clip_id, time_ms),
+        TimelineEdit::RemoveClip { clip_id } => editor.remove_clip(clip_id),
         TimelineEdit::Reorder { clip_id, to_index } => editor.reorder(clip_id, to_index),
         TimelineEdit::AddTrack { kind } => editor.add_track(kind),
+        TimelineEdit::RemoveTrack { track_id } => editor.remove_track(track_id),
         TimelineEdit::ReorderTrack { track_id, to_index } => {
             editor.reorder_track(track_id, to_index)
         }
@@ -1042,6 +1627,7 @@ fn apply_edit(
         } => editor.resize_transition(transition_id, duration_ms),
         TimelineEdit::RemoveTransition { transition_id } => editor.remove_transition(transition_id),
         TimelineEdit::Undo => editor.undo(),
+        TimelineEdit::Redo => editor.redo(),
     }
     .map_err(project_error)?;
     encode(snapshot(project, editor, session))
@@ -1097,7 +1683,13 @@ fn check_revision(expected: Option<&str>, current: &str) -> Result<(), (i64, Str
 fn snapshot(project: Project, editor: &Editor, session: &str) -> TimelineSnapshot {
     TimelineSnapshot {
         project,
+        path: editor.active_path().map(Path::to_owned),
+        document_id: editor
+            .activation_revision()
+            .map(|revision| format!("{session}-{revision:x}")),
         revision: revision(editor, session),
+        can_undo: editor.history_availability().0,
+        can_redo: editor.history_availability().1,
     }
 }
 

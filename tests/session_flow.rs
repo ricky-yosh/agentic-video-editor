@@ -167,3 +167,56 @@ fn selects_live_sessions_and_rejects_stale_or_reused_sockets() {
         );
     }
 }
+
+#[test]
+fn discovers_and_selects_an_empty_backend() {
+    let home = tempfile::tempdir().expect("private test home");
+    let home = home.path().canonicalize().unwrap();
+    let socket = home.join("blank.sock");
+    let _server = Server {
+        child: command(&home)
+            .arg("--socket")
+            .arg(&socket)
+            .args(["serve", "--discover"])
+            .spawn()
+            .unwrap(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let discovered = loop {
+        let listed = success(command(&home).arg("sessions").output().unwrap());
+        if !listed.as_array().unwrap().is_empty() {
+            break listed;
+        }
+        assert!(Instant::now() < deadline, "empty backend not discovered");
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let id = discovered[0]["id"].as_str().unwrap();
+    assert!(discovered[0]["project"].is_null());
+    let info = success(
+        command(&home)
+            .args(["--session", id, "session-info"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(info["id"], id);
+    assert!(info["project"].is_null());
+    assert!(
+        !command(&home)
+            .args(["--session", id, "timeline"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let path = home.join("new.ave.json");
+    success(
+        command(&home)
+            .args(["--session", id, "create"])
+            .arg(&path)
+            .output()
+            .unwrap(),
+    );
+    let listed = success(command(&home).arg("sessions").output().unwrap());
+    assert_eq!(listed[0]["id"], id);
+    assert_eq!(listed[0]["project"], path.to_str().unwrap());
+}

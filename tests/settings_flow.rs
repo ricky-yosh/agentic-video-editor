@@ -124,7 +124,7 @@ fn settings_migrate_lazily_and_resolve_preview_and_export_jobs() {
     let defaults = json!({"width": 1280, "height": 720, "fps": 30});
     let hd60 = json!({"width": 1920, "height": 1080, "fps": 60});
     let migrated = server.call(&["open", "cut.json"]);
-    assert_eq!(migrated["version"], 6);
+    assert_eq!(migrated["version"], 7);
     assert_eq!(migrated["settings"], defaults);
     assert_eq!(migrated["titles"][0]["text"], "Legacy title");
     assert_eq!(server.call(&["settings"]), defaults);
@@ -246,7 +246,7 @@ fn settings_migrate_lazily_and_resolve_preview_and_export_jobs() {
     drop(server);
     let server = Server::start(root);
     let reopened = server.call(&["open", "cut.json"]);
-    assert_eq!(reopened["version"], 6);
+    assert_eq!(reopened["version"], 7);
     assert_eq!(
         reopened["settings"],
         json!({"width": 1280, "height": 720, "fps": 60})

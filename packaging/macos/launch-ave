@@ -41,19 +41,30 @@ launch_error() {
 
 interactive=false
 if [[ $# -eq 0 ]]; then interactive=true; fi
-project="$(cat "$bin_dir/../Resources/project-path")"
+project=
+if [[ -f "$bin_dir/../Resources/project-path" ]]; then
+    project="$(cat "$bin_dir/../Resources/project-path")"
+fi
 "$bin_dir/ave-backend" serve --discover >"$work/backend.log" 2>&1 &
 backend_pid=$!
+ready=false
 for ((attempt = 0; attempt < 200; attempt++)); do
-    if [[ -S "$AVE_SOCKET" ]]; then break; fi
+    if [[ -S "$AVE_SOCKET" ]] && "$bin_dir/ave-backend" session-info >/dev/null 2>&1; then
+        ready=true
+        break
+    fi
     if ! kill -0 "$backend_pid" 2>/dev/null; then break; fi
     sleep .025
 done
-if [[ ! -S "$AVE_SOCKET" ]]; then
+if [[ "$ready" != true ]] || ! kill -0 "$backend_pid" 2>/dev/null; then
     launch_error "The backend did not start. $(cat "$work/backend.log")"
 fi
-if ! result="$("$bin_dir/ave-backend" open "$project" 2>&1)"; then
-    launch_error "The trailer could not be opened. $result"
+if [[ -n "$project" ]] && ! result="$("$bin_dir/ave-backend" open "$project" 2>&1)"; then
+    if [[ "$interactive" = true ]]; then
+        /usr/bin/osascript -e 'on run argv' -e 'display alert "AVE could not open the startup project" message (item 1 of argv)' -e 'end run' "$result" >/dev/null 2>&1 || true
+    else
+        launch_error "The startup project could not be opened. $result"
+    fi
 fi
 "$bin_dir/ave-frontend" "$@" &
 frontend_pid=$!

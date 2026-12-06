@@ -282,7 +282,8 @@ impl<'a> Compiler<'a> {
             None
         };
         let audio = if let Some(stream) = streams.audio {
-            self.graph.push_str(&audio_filter(media, stream, input)?);
+            self.graph
+                .push_str(&audio_filter(media, stream, input, clip.effective_gain())?);
             Some(format!("a{input}"))
         } else {
             None

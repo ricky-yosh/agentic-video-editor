@@ -6,7 +6,7 @@ use ave::model::Project;
 use ave::rpc::TimelineEdit;
 use ave::title::{Rgb, Title, TitleAlignment, TitleBackground, TitlePatch, TitleSpec, TitleWeight};
 use rune::tok::{Theme, type_};
-use rune::{Align, El, ScrollSpec, TextEdit, col, row, text, text_input};
+use rune::{Align, El, ScrollSpec, TextEdit, col, el, row, text, text_input};
 
 use crate::{State, button, button_content};
 
@@ -18,6 +18,10 @@ pub(super) struct TitleEditor {
 }
 
 impl TitleEditor {
+    pub(super) fn is_selected(&self, id: u64) -> bool {
+        self.selected == Some(id)
+    }
+
     pub(super) fn reset(&mut self) {
         self.selected = None;
         self.draft = TitleDraft::default();
@@ -41,17 +45,32 @@ impl TitleEditor {
         }
     }
 
-    pub(super) fn detach_after_refresh(&mut self, previous: Option<&Project>) -> bool {
-        let Some(id) = self.selected.take() else {
+    /// Preserve an unaffected draft; detach a conflicting dirty draft instead of overwriting
+    /// another client's edit to the same title.
+    pub(super) fn sync_after_refresh(
+        &mut self,
+        previous: Option<&Project>,
+        project: &Project,
+    ) -> bool {
+        let Some(id) = self.selected else {
             return false;
         };
         let old = previous.and_then(|project| project.titles.iter().find(|title| title.id == id));
+        let new = project.titles.iter().find(|title| title.id == id);
+        if old == new {
+            return false;
+        }
         if let Some(old) = old
             && self.draft.spec().map_or(true, |draft| draft != old.spec)
         {
+            self.selected = None;
             return true;
         }
-        self.draft = TitleDraft::default();
+        if let Some(new) = new {
+            self.load(new);
+        } else {
+            self.reset();
+        }
         false
     }
 
@@ -143,10 +162,11 @@ impl State {
         if !self.busy && !self.refresh_required {
             self.notice = None;
             self.titles.reset();
+            self.titles.draft.start = TextEdit::new(self.playhead_ms().to_string());
         }
     }
 
-    fn select_title(&mut self, id: u64) {
+    pub(super) fn select_title(&mut self, id: u64) {
         if !self.busy
             && self.titles.selected != Some(id)
             && let Some(title) = self
@@ -233,7 +253,7 @@ pub(super) fn view(project: &Project, state: &State, palette: &Theme) -> El {
     for title in project.titles.iter().rev() {
         let id = title.id;
         let sample = title.spec.text.lines().next().unwrap_or_default();
-        let label = format!("#{id} {sample}");
+        let label = sample.to_owned();
         list = list.child(
             button_content(format!("edit-title-{id}"), state.busy, palette)
                 .label(format!("Edit title {id}: {sample}"))
@@ -320,6 +340,21 @@ fn form(state: &State, disabled: bool, palette: &Theme) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
+        .child(
+            text(if state.titles.selected.is_some() {
+                format!(
+                    "Selected title · {}",
+                    draft.text.text.lines().next().unwrap_or("Untitled")
+                )
+            } else {
+                "New title".into()
+            })
+            .key("title-editor-heading")
+            .w_full()
+            .truncate()
+            .font(type_::SECTION)
+            .color(palette.text),
+        )
         .child(field("title-text", "Text", &draft.text, |draft| &mut draft.text).w_full())
         .child(
             row()
@@ -356,17 +391,41 @@ fn form(state: &State, disabled: bool, palette: &Theme) -> El {
                 .key("title-colors")
                 .w_full()
                 .gap(8.0)
-                .child(field("title-color", "Text color", &draft.color, |draft| {
-                    &mut draft.color
-                }))
-                .child(input(
-                    "title-background-color",
-                    "Background color",
-                    &draft.background,
-                    |draft| &mut draft.background,
-                    disabled || !draft.solid,
-                    palette,
-                )),
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .items_center()
+                        .gap(5.0)
+                        .child(swatch("text-color-swatch", &draft.color.text, palette))
+                        .child(field("title-color", "Text color", &draft.color, |draft| {
+                            &mut draft.color
+                        })),
+                )
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .items_center()
+                        .gap(5.0)
+                        .child(swatch(
+                            "background-color-swatch",
+                            if draft.solid {
+                                &draft.background.text
+                            } else {
+                                ""
+                            },
+                            palette,
+                        ))
+                        .child(input(
+                            "title-background-color",
+                            "Background color",
+                            &draft.background,
+                            |draft| &mut draft.background,
+                            disabled || !draft.solid,
+                            palette,
+                        )),
+                ),
         )
         .child(
             row()
@@ -399,6 +458,33 @@ fn form(state: &State, disabled: bool, palette: &Theme) -> El {
                 )),
         )
         .child(actions)
+        .child(
+            text("Render preview to see the saved title.")
+                .font(type_::LABEL)
+                .color(palette.text_secondary),
+        )
+}
+
+fn swatch(key: &str, value: &str, palette: &Theme) -> El {
+    let parsed = Rgb::from_str(value)
+        .ok()
+        .and_then(|_| rune::color::hex(value));
+    el().key(key)
+        .size(24.0, 24.0)
+        .shrink_by(0.0)
+        .radius(4.0)
+        .fill(parsed.unwrap_or(palette.bg))
+        .border(1.0, palette.text_secondary)
+        .label(if parsed.is_some() {
+            format!("Color {value}")
+        } else {
+            "No valid color or transparent".into()
+        })
+        .help(if parsed.is_some() {
+            value.to_owned()
+        } else {
+            "Transparent or invalid color".into()
+        })
 }
 
 fn input(
@@ -460,4 +546,52 @@ fn choice(
                 .w_full()
                 .on_press(action),
         )
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+    use ave::model::{Editor, TrackKind};
+
+    #[test]
+    fn title_draft_only_detaches_when_the_same_title_changes() {
+        let root = std::env::temp_dir().join(format!(
+            "ave-title-sync-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let mut editor = Editor::default();
+        editor.create(&root.join("project.json")).unwrap();
+        let before = editor
+            .add_title(TitleSpec {
+                text: "Original title".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut draft = TitleEditor::default();
+        draft.load(&before.titles[0]);
+        draft.draft.text = TextEdit::new("Local draft");
+        let unrelated = editor.add_track(TrackKind::Audio).unwrap();
+        assert!(!draft.sync_after_refresh(Some(&before), &unrelated));
+        assert_eq!(draft.selected, Some(1));
+        assert_eq!(draft.draft.text.text, "Local draft");
+        let conflicting = editor
+            .edit_title(
+                1,
+                TitlePatch {
+                    text: Some("External edit".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(draft.sync_after_refresh(Some(&unrelated), &conflicting));
+        assert_eq!(draft.selected, None);
+        assert_eq!(draft.draft.text.text, "Local draft");
+        drop(editor);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

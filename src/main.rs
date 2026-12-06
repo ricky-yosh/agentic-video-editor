@@ -12,7 +12,7 @@ use std::thread;
 use std::time::Duration;
 
 use ave::jobs::{JobInfo, JobState};
-use ave::model::TrackKind;
+use ave::model::{ClipEdge, TrackKind};
 use ave::rpc::{self, Client, TimelineEdit};
 use ave::session;
 use ave::settings::SettingsPatch;
@@ -43,12 +43,44 @@ enum Command {
     },
     /// List live discoverable sessions and their active project paths as JSON.
     Sessions,
+    /// Inspect the selected backend identity and active project, even when empty.
+    SessionInfo,
     /// Create and activate a project.
     Create { project: PathBuf },
     /// Open and activate a saved project.
     Open { project: PathBuf },
+    /// Close the saved project and release its lock.
+    Close,
+    /// Save the active project to a new file and activate the copy.
+    SaveAs { project: PathBuf },
     /// Import and append a clip to the default video track.
     AddClip { media: PathBuf },
+    /// Append imported media to any track without changing its layout.
+    AppendClip { media: PathBuf, track_id: u64 },
+    /// Atomically append 1–16 media sources to one track, in the given order.
+    AppendClips {
+        track_id: u64,
+        #[arg(required = true, num_args = 1..)]
+        media: Vec<PathBuf>,
+    },
+    /// Inspect a local media file without changing the active timeline.
+    InspectMedia { media: PathBuf },
+    /// Replace a clip source without changing its trim or placement.
+    RelinkClip { clip_id: u64, media: PathBuf },
+    /// Change a clip's audio gain (0–200 percent) and/or mute state.
+    SetClipAudio {
+        clip_id: u64,
+        #[arg(long)]
+        gain_percent: Option<u16>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        muted: Option<bool>,
+    },
+    /// Mute or unmute an entire track's audio.
+    SetTrackMute {
+        track_id: u64,
+        #[arg(action = clap::ArgAction::Set)]
+        muted: bool,
+    },
     /// Import media at an explicit position on a track.
     PlaceClip {
         media: PathBuf,
@@ -63,6 +95,8 @@ enum Command {
     },
     /// Add a video or audio track at the top of the stack.
     AddTrack { kind: TrackType },
+    /// Remove an empty non-primary track.
+    RemoveTrack { track_id: u64 },
     /// Move a track to a zero-based index in the bottom-to-top order.
     ReorderTrack { track_id: u64, to_index: usize },
     /// Set a clip's source in and out points in milliseconds.
@@ -74,6 +108,17 @@ enum Command {
         /// Exclusive source out point.
         source_out_ms: u64,
     },
+    /// Trim one timeline edge without moving other clips.
+    TrimEdge {
+        clip_id: u64,
+        #[arg(value_enum)]
+        edge: EdgeType,
+        time_ms: u64,
+    },
+    /// Split a clip at an exact timeline millisecond.
+    SplitClip { clip_id: u64, time_ms: u64 },
+    /// Remove a timeline clip and its attached transitions (does not delete source media).
+    RemoveClip { clip_id: u64 },
     /// Move a clip to its final index on a ripple track.
     Reorder {
         /// Stable clip ID from the timeline.
@@ -83,6 +128,8 @@ enum Command {
     },
     /// Undo the last timeline edit in the active session.
     Undo,
+    /// Reapply the most recently undone timeline edit.
+    Redo,
     /// Add, edit, or remove text overlays and title cards.
     Title {
         #[command(subcommand)]
@@ -145,6 +192,12 @@ impl From<SettingsOptions> for SettingsPatch {
             fps: options.fps,
         }
     }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum EdgeType {
+    Start,
+    End,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -403,9 +456,67 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
             result.map_err(|error| format!("serve on {}: {error}", socket.display()))?;
             return Ok(());
         }
+        Command::SessionInfo => return write_json(&client.session_info()?),
         Command::Create { project } => client.create(&project)?,
         Command::Open { project } => client.open(&project)?,
+        Command::Close => return write_json(&client.close_project(None)?),
+        Command::SaveAs { project } => client.save_as(&project, None)?.project,
         Command::AddClip { media } => client.add_clip(&media)?,
+        Command::AppendClip { media, track_id } => {
+            client
+                .edit(
+                    TimelineEdit::AppendClip {
+                        path: media,
+                        track_id,
+                    },
+                    None,
+                )?
+                .project
+        }
+        Command::AppendClips { track_id, media } => {
+            client
+                .edit(
+                    TimelineEdit::AppendClips {
+                        paths: media,
+                        track_id,
+                    },
+                    None,
+                )?
+                .project
+        }
+        Command::InspectMedia { media } => return write_json(&client.inspect_media(&media, None)?),
+        Command::RelinkClip { clip_id, media } => {
+            client
+                .edit(
+                    TimelineEdit::RelinkClip {
+                        clip_id,
+                        path: media,
+                    },
+                    None,
+                )?
+                .project
+        }
+        Command::SetClipAudio {
+            clip_id,
+            gain_percent,
+            muted,
+        } => {
+            client
+                .edit(
+                    TimelineEdit::SetClipAudio {
+                        clip_id,
+                        gain_percent,
+                        muted,
+                    },
+                    None,
+                )?
+                .project
+        }
+        Command::SetTrackMute { track_id, muted } => {
+            client
+                .edit(TimelineEdit::SetTrackMute { track_id, muted }, None)?
+                .project
+        }
         Command::PlaceClip {
             media,
             track_id,
@@ -434,6 +545,11 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
             };
             client.edit(TimelineEdit::AddTrack { kind }, None)?.project
         }
+        Command::RemoveTrack { track_id } => {
+            client
+                .edit(TimelineEdit::RemoveTrack { track_id }, None)?
+                .project
+        }
         Command::ReorderTrack { track_id, to_index } => {
             client
                 .edit(TimelineEdit::ReorderTrack { track_id, to_index }, None)?
@@ -455,12 +571,42 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
                 )?
                 .project
         }
+        Command::TrimEdge {
+            clip_id,
+            edge,
+            time_ms,
+        } => {
+            client
+                .edit(
+                    TimelineEdit::TrimEdge {
+                        clip_id,
+                        edge: match edge {
+                            EdgeType::Start => ClipEdge::Start,
+                            EdgeType::End => ClipEdge::End,
+                        },
+                        time_ms,
+                    },
+                    None,
+                )?
+                .project
+        }
+        Command::SplitClip { clip_id, time_ms } => {
+            client
+                .edit(TimelineEdit::SplitClip { clip_id, time_ms }, None)?
+                .project
+        }
+        Command::RemoveClip { clip_id } => {
+            client
+                .edit(TimelineEdit::RemoveClip { clip_id }, None)?
+                .project
+        }
         Command::Reorder { clip_id, to_index } => {
             client
                 .edit(TimelineEdit::Reorder { clip_id, to_index }, None)?
                 .project
         }
         Command::Undo => client.edit(TimelineEdit::Undo, None)?.project,
+        Command::Redo => client.edit(TimelineEdit::Redo, None)?.project,
         Command::Title { command } => client.edit(command.into(), None)?.project,
         Command::Transition { command } => client.edit(command.into(), None)?.project,
         Command::Timeline => client.timeline()?,

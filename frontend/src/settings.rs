@@ -125,6 +125,17 @@ pub(super) fn view(state: &State, palette: &Theme) -> El {
         .gap(16.0)
         .child(message("current-settings", &saved, palette))
         .child(
+            text(if dirty {
+                "Unsaved settings draft · apply to saved project"
+            } else {
+                "Settings match saved project"
+            })
+            .key("settings-draft-status")
+            .role("status")
+            .font(type_::BODY)
+            .color(palette.text_secondary),
+        )
+        .child(
             row()
                 .w_full()
                 .gap(10.0)
@@ -157,7 +168,7 @@ pub(super) fn view(state: &State, palette: &Theme) -> El {
             row()
                 .gap(10.0)
                 .child(
-                    button("preset-1080p60", "1080p60 preset", disabled, palette)
+                    button("preset-1080p60", "1920 × 1080 · 60 fps", disabled, palette)
                         .on_press(State::draft_1080p60),
                 )
                 .child(

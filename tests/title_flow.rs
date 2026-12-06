@@ -109,7 +109,7 @@ fn title_edits_migrate_reopen_and_undo_without_reusing_ids() {
     let fixture = TempDir::with_prefix_in("ave-title-", "/tmp").expect("create project fixture");
     let root = fixture.path();
     let project_path = root.join("legacy.json");
-    let legacy = json!({
+    let mut legacy = json!({
         "version": 3,
         "next_clip_id": 19,
         "next_track_id": 8,
@@ -129,7 +129,15 @@ fn title_edits_migrate_reopen_and_undo_without_reusing_ids() {
     let server = Server::start(root);
     let client = server.client();
     let migrated = server.call(&["open", "legacy.json"]);
-    assert_eq!(migrated["version"], 6);
+    assert_eq!(migrated["version"], 7);
+    for track in legacy["tracks"].as_array_mut().unwrap() {
+        track["muted"] = json!(false);
+    }
+    for clip in legacy["clips"].as_array_mut().unwrap() {
+        clip["muted"] = json!(false);
+        clip["gain_percent"] = json!(100);
+    }
+
     for field in ["tracks", "clips", "next_clip_id", "next_track_id"] {
         assert_eq!(migrated[field], legacy[field], "migration changed {field}");
     }

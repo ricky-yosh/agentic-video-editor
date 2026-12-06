@@ -329,6 +329,7 @@ fn render_jobs_export_the_edited_timeline_and_invalidate_old_previews() {
     let export = server.call(&["export", "cut.mp4", "--wait"]);
     assert_eq!(export["state"], "succeeded");
     assert_eq!(export["kind"], "export");
+    assert_eq!(export["progress_percent"], 100);
     let export_path = root
         .join("cut.mp4")
         .canonicalize()
@@ -385,6 +386,7 @@ fn render_jobs_export_the_edited_timeline_and_invalidate_old_previews() {
     let preview = server.call(&["preview", "--wait"]);
     assert_eq!(preview["state"], "succeeded");
     assert_eq!(preview["kind"], "preview");
+    assert_eq!(preview["progress_percent"], 100);
     assert_eq!(preview["revision"], export["revision"]);
     let preview_path = preview["output"].as_str().expect("preview output");
     let preview_media = probe(root, preview_path);
@@ -443,7 +445,7 @@ fn render_jobs_cancel_the_encoder_and_report_failures_without_publishing() {
     fs::create_dir(root.join("encoder")).expect("create test encoder directory");
     encoder_script(
         root,
-        "printf '%s\\n' \"$$\" > \"$AVE_TEST_ENCODER_PID\"\nexec sleep 60",
+        "printf '%s\\n' \"$$\" > \"$AVE_TEST_ENCODER_PID\"\nprintf 'out_time_us=250000\\nprogress=continue\\n'\nprintf 'out_time_us=100000\\nprogress=continue\\n'\nexec sleep 60",
     );
 
     let server = Server::start(root, Some(&root.join("encoder")));
@@ -455,8 +457,15 @@ fn render_jobs_cancel_the_encoder_and_report_failures_without_publishing() {
         fs::metadata(root.join("encoder.pid")).is_ok_and(|meta| meta.len() > 0)
     });
     let pid = fs::read_to_string(root.join("encoder.pid")).expect("read test encoder PID");
+    wait_until("encoder progress", || {
+        server.call(&["job-status", &id])["progress_percent"] == 25
+    });
     assert_eq!(server.call(&["job-status", &id])["state"], "running");
-    assert_eq!(server.call(&["cancel-job", &id])["state"], "cancelled");
+    assert!(server.call(&["close"])["project"].is_null());
+    assert_eq!(server.call(&["job-status", &id])["state"], "running");
+    let cancelled = server.call(&["cancel-job", &id]);
+    assert_eq!(cancelled["state"], "cancelled");
+    assert_eq!(cancelled["progress_percent"], 25);
     wait_until("encoder to be killed and reaped", || {
         !Command::new("kill")
             .args(["-0", pid.trim()])
@@ -466,6 +475,7 @@ fn render_jobs_cancel_the_encoder_and_report_failures_without_publishing() {
             .success()
     });
     assert!(!root.join("cancelled.mp4").exists());
+    server.call(&["open", "cut.ave.json"]);
 
     encoder_script(
         root,

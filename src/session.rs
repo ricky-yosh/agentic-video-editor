@@ -59,7 +59,7 @@ impl Drop for Registration {
     }
 }
 
-/// Lists verifiably live backends with an open project, ordered by session ID.
+/// Lists verifiably live backends, including those with no open project, ordered by session ID.
 ///
 /// # Errors
 /// Returns an error if the registry exists but cannot be read safely.
@@ -91,7 +91,7 @@ pub fn list() -> io::Result<Vec<Session>> {
 /// Resolves exactly the requested published session after a fresh identity check.
 ///
 /// # Errors
-/// Returns an error if the selected session is invalid, unavailable, or has no open project.
+/// Returns an error if the selected session is invalid or unavailable.
 pub fn resolve(id: &str) -> io::Result<Session> {
     if !valid_id(id) {
         return Err(io::Error::new(
@@ -117,10 +117,10 @@ fn resolve_entry(id: &str, entry: &Path) -> io::Result<Session> {
     let info = Client::new(socket.clone())
         .probe_session()
         .map_err(io::Error::other)?;
-    if info.id != id || info.project.is_none() {
+    if info.id != id {
         return Err(io::Error::new(
             ErrorKind::NotFound,
-            "Session identity or active project changed",
+            "Session identity changed",
         ));
     }
     Ok(Session { socket, info })
@@ -149,7 +149,7 @@ fn registry_path() -> io::Result<PathBuf> {
     Ok(fs::canonicalize(home)?.join(".ave/sessions"))
 }
 
-fn create_directory(path: &Path) -> io::Result<()> {
+pub(crate) fn create_directory(path: &Path) -> io::Result<()> {
     match fs::DirBuilder::new().mode(0o700).create(path) {
         Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
         result => result,
@@ -161,7 +161,7 @@ fn check_registry(path: &Path) -> io::Result<()> {
     check_private_directory(path)
 }
 
-fn check_registry_parent(path: &Path) -> io::Result<()> {
+pub(crate) fn check_registry_parent(path: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_dir()
         || metadata.uid() != geteuid().as_raw()
@@ -205,7 +205,7 @@ fn check_private_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn owned_private(metadata: &fs::Metadata) -> bool {
+pub(crate) fn owned_private(metadata: &fs::Metadata) -> bool {
     metadata.uid() == geteuid().as_raw() && metadata.permissions().mode() & 0o077 == 0
 }
 

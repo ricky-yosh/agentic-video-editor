@@ -1,18 +1,25 @@
 #!/bin/bash
 
 set -euo pipefail
-if [[ $# != 2 || "$2" != *.app ]]; then
-    printf 'Usage: %s PROJECT.ave.json OUTPUT.app\n' "$0" >&2
+if [[ $# -lt 1 || $# -gt 2 || "${!#}" != *.app ]]; then
+    printf 'Usage: %s [PROJECT.ave.json] OUTPUT.app\n' "$0" >&2
     exit 2
 fi
 
 script_dir="$(cd -- "$(dirname -- "$0")" && pwd -P)"
 repo="$(cd -- "$script_dir/../.." && pwd -P)"
-project="$(cd -- "$(dirname -- "$1")" && pwd -P)/$(basename -- "$1")"
-output_dir="$(cd -- "$(dirname -- "$2")" && pwd -P)"
-output="$output_dir/$(basename -- "$2")"
-if [[ ! -f "$project" || -e "$output" || -L "$output" ]]; then
-    printf 'The project must exist and the output bundle path must be new.\n' >&2
+project=
+if [[ $# -eq 2 ]]; then
+    project="$(cd -- "$(dirname -- "$1")" && pwd -P)/$(basename -- "$1")"
+    if [[ ! -f "$project" ]]; then
+        printf 'The optional startup project must exist.\n' >&2
+        exit 1
+    fi
+fi
+output_dir="$(cd -- "$(dirname -- "${!#}")" && pwd -P)"
+output="$output_dir/$(basename -- "${!#}")"
+if [[ -e "$output" || -L "$output" ]]; then
+    printf 'The output bundle path must be new.\n' >&2
     exit 1
 fi
 
@@ -30,7 +37,9 @@ cp "$script_dir/Info.plist" "$bundle/Contents/"
 install -m 755 "$script_dir/launch-ave" "$bundle/Contents/MacOS/launch-ave"
 install -m 755 "$build_dir/debug/ave" "$bundle/Contents/MacOS/ave-backend"
 install -m 755 "$build_dir/debug/ave-frontend" "$bundle/Contents/MacOS/ave-frontend"
-printf '%s\n' "$project" > "$bundle/Contents/Resources/project-path"
+if [[ -n "$project" ]]; then
+    printf '%s\n' "$project" > "$bundle/Contents/Resources/project-path"
+fi
 codesign --force --deep --sign - "$bundle"
 codesign --verify --deep --strict "$bundle"
 # Claim a fresh destination before copying the signed bundle into it.

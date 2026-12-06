@@ -18,12 +18,31 @@ use crate::settings::{RenderSettings, SettingsPatch};
 use crate::title::{Title, TitlePatch, TitleSpec};
 use crate::transition::{Transition, TransitionKind};
 
-const PROJECT_VERSION: u32 = 6;
+const PROJECT_VERSION: u32 = 7;
 const PRIMARY_TRACK_ID: u64 = 1;
 const LOCK_EXTENSION: &str = "ave-lock";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const PROBE_OUTPUT_LIMIT: u64 = 256 * 1024;
+/// Maximum number of input paths in an atomic batch append.
+pub const MAX_IMPORT_PATHS: usize = 16;
+/// Maximum JSON-encoded path array size in an atomic batch append.
+pub const MAX_IMPORT_PATH_BYTES: usize = 48 * 1024;
+/// Maximum aggregate media probing budget for a batch append.
+pub const IMPORT_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Canonical source metadata for read-only media inspection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaInfo {
+    /// Absolute, canonical local file reference; the source is not copied.
+    pub path: PathBuf,
+    /// Positive finite source duration in milliseconds.
+    pub duration_ms: u64,
+    /// Whether the source contains a usable audio stream.
+    pub has_audio: bool,
+    /// Whether the source contains a video stream (excluding attached pictures).
+    pub has_video: bool,
+}
 
 /// A saved project with ordered video and audio tracks and a title layer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +74,9 @@ pub struct Track {
     pub kind: TrackKind,
     /// How duration changes affect other clips on the track.
     pub layout: TrackLayout,
+    /// Whether the track contributes silent audio.
+    #[serde(default)]
+    pub muted: bool,
 }
 
 /// The kind of media a track contributes to the render.
@@ -77,6 +99,14 @@ pub enum TrackLayout {
     Positioned,
 }
 
+/// An edge of a clip on the timeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipEdge {
+    Start,
+    End,
+}
+
 /// A reference to imported media placed on a timeline track.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Clip {
@@ -96,6 +126,22 @@ pub struct Clip {
     pub source_out_ms: u64,
     /// The full duration of the source media in milliseconds.
     pub media_duration_ms: u64,
+    /// Linear audio gain, in percent of source volume.
+    #[serde(default = "unity_gain")]
+    pub gain_percent: u16,
+    /// Whether the clip audio is muted independently of its gain.
+    #[serde(default)]
+    pub muted: bool,
+}
+
+const fn unity_gain() -> u16 {
+    100
+}
+
+impl Clip {
+    pub(crate) fn effective_gain(&self) -> u16 {
+        if self.muted { 0 } else { self.gain_percent }
+    }
 }
 
 /// The active project and the operations that update it.
@@ -108,9 +154,11 @@ pub struct Editor {
 #[derive(Debug)]
 struct ActiveProject {
     path: PathBuf,
+    activation_revision: u64,
     project: Project,
     lock: File,
     undo: Vec<Project>,
+    redo: Vec<Project>,
 }
 
 /// An editing operation that could not be completed.
@@ -192,26 +240,22 @@ impl Editor {
     ///
     /// Returns an error if the path is invalid, already exists, or cannot be written.
     pub fn create(&mut self, path: &Path) -> Result<Project, ProjectError> {
-        let name = path.file_name().ok_or_else(|| {
-            ProjectError::project("expected a project filename").at(path, "create")
-        })?;
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty());
-        let parent = parent.unwrap_or_else(|| Path::new("."));
-        let parent = parent.canonicalize().map_err(|error| {
-            ProjectError::project("cannot resolve project directory")
-                .at(path, "create")
-                .caused_by(error)
-        })?;
-        let path = parent.join(name);
-        require_project_path(&path)?;
-        if fs::symlink_metadata(&path).is_ok() {
-            return Err(project_exists(&path));
-        }
+        let path = new_project_path(path, "create")?;
         let revision = next_revision(self.revision)?;
         let lock = lock_project(&path)?;
         let project = Project::with_primary_track(Vec::new(), 1);
+        write_project(&path, &project, SaveMode::Create)?;
+        self.revision = revision;
+        Ok(self.activate(path, project, lock))
+    }
+
+    /// Saves the active timeline to a new file and switches to that file.
+    /// The original remains unchanged; undo history starts fresh.
+    pub fn save_as(&mut self, path: &Path) -> Result<Project, ProjectError> {
+        let project = self.timeline()?;
+        let path = new_project_path(path, "save as")?;
+        let revision = next_revision(self.revision)?;
+        let lock = lock_project(&path)?;
         write_project(&path, &project, SaveMode::Create)?;
         self.revision = revision;
         Ok(self.activate(path, project, lock))
@@ -239,7 +283,9 @@ impl Editor {
             let project = read_project(&path)?;
             if active.project != project {
                 active.undo.clear();
+                active.redo.clear();
                 active.project = project.clone();
+                active.activation_revision = revision;
             }
             self.revision = revision;
             return Ok(project);
@@ -250,6 +296,17 @@ impl Editor {
         Ok(self.activate(path, project, lock))
     }
 
+    /// Closes the saved active project, releasing its lock and session history.
+    pub fn close(&mut self) -> Result<(), ProjectError> {
+        if self.active.is_none() {
+            return Err(no_active_project());
+        }
+        let revision = next_revision(self.revision)?;
+        self.active = None;
+        self.revision = revision;
+        Ok(())
+    }
+
     /// Probes local media and appends it to the project's default video track.
     ///
     /// # Errors
@@ -257,11 +314,123 @@ impl Editor {
     /// Returns an error if no project is active, FFprobe cannot read the media,
     /// the resulting timeline exceeds the time range, or the updated file cannot be saved.
     pub fn add_clip(&mut self, path: &Path) -> Result<Project, ProjectError> {
+        self.append_clip(path, PRIMARY_TRACK_ID)
+    }
+
+    /// Append media at the end of a track without changing its layout.
+    pub fn append_clip(&mut self, path: &Path, track_id: u64) -> Result<Project, ProjectError> {
         let active = self.active.as_ref().ok_or_else(no_active_project)?;
-        let start_ms = active.project.track_end(PRIMARY_TRACK_ID)?;
+        active.project.track_index(track_id)?;
+        let start_ms = active.project.track_end(track_id)?;
+        let (path, media_duration_ms) = read_source(path)?;
+        self.apply_edit(|project| project.insert_clip(path, track_id, start_ms, media_duration_ms))
+    }
+
+    /// Inspect local media without changing project state, history, or revision.
+    pub fn inspect_media(&self, path: &Path) -> Result<MediaInfo, ProjectError> {
+        self.active.as_ref().ok_or_else(no_active_project)?;
+        if !path.is_absolute() {
+            return Err(ProjectError::media(
+                path,
+                "expected an absolute source path",
+            ));
+        }
+        let deadline = Instant::now() + PROBE_TIMEOUT;
+        let path = resolve_source(path)?;
+        probe_media(&path, deadline, true)
+    }
+
+    /// Append a bounded batch in input order as a single validated, saved edit.
+    /// Canonically duplicate paths within the batch are appended only once.
+    pub fn append_clips(
+        &mut self,
+        paths: &[PathBuf],
+        track_id: u64,
+    ) -> Result<Project, ProjectError> {
+        let active = self.active.as_ref().ok_or_else(no_active_project)?;
+        validate_import_paths(paths)?;
+        let track = &active.project.tracks[active.project.track_index(track_id)?];
+        let start = active.project.track_end(track_id)?;
+        let deadline = Instant::now() + IMPORT_PROBE_TIMEOUT;
+        let mut seen = HashSet::new();
+        let mut canonical = Vec::with_capacity(paths.len());
+        for path in paths {
+            let resolved = resolve_source(path)?;
+            if seen.insert(resolved.clone()) {
+                canonical.push(resolved);
+            }
+        }
+        validate_import_paths(&canonical)?;
+
+        let mut sources = Vec::with_capacity(canonical.len());
+        for path in &canonical {
+            let source = probe_media(path, deadline, true)?;
+            if track.kind == TrackKind::Audio && !source.has_audio {
+                return Err(ProjectError::media(
+                    path,
+                    format!("audio track {track_id} requires a source with audio"),
+                ));
+            }
+            sources.push(source);
+        }
+        self.apply_edit(|project| {
+            let mut start_ms = start;
+            for source in sources {
+                let end = clip_end(start_ms, source.duration_ms)?;
+                project.insert_clip(source.path, track_id, start_ms, source.duration_ms)?;
+                start_ms = end;
+            }
+            Ok(())
+        })
+    }
+
+    /// Replaces one clip's media reference without changing its timeline or trim.
+    pub fn relink_clip(&mut self, clip_id: u64, path: &Path) -> Result<Project, ProjectError> {
+        let active = self.active.as_ref().ok_or_else(no_active_project)?;
+        let index = active.project.clip_index(clip_id)?;
         let (path, media_duration_ms) = read_source(path)?;
         self.apply_edit(|project| {
-            project.insert_clip(path, PRIMARY_TRACK_ID, start_ms, media_duration_ms)
+            let clip = &mut project.clips[index];
+            if clip.source_out_ms > media_duration_ms {
+                return Err(ProjectError::edit(format!("clip {clip_id}: replacement media is {media_duration_ms} ms but the source out point is {} ms", clip.source_out_ms)));
+            }
+            clip.path = path;
+            clip.media_duration_ms = media_duration_ms;
+            Ok(())
+        })
+    }
+
+    /// Change a clip's gain and/or mute state without affecting placement.
+    pub fn set_clip_audio(
+        &mut self,
+        clip_id: u64,
+        gain_percent: Option<u16>,
+        muted: Option<bool>,
+    ) -> Result<Project, ProjectError> {
+        self.apply_edit(|project| {
+            let index = project.clip_index(clip_id)?;
+            let clip = &mut project.clips[index];
+            if let Some(gain) = gain_percent {
+                if gain > 200 {
+                    return Err(ProjectError::edit(
+                        "clip gain must be between 0 and 200 percent",
+                    ));
+                }
+                clip.gain_percent = gain;
+            }
+            if let Some(muted) = muted {
+                clip.muted = muted;
+            }
+            Ok(())
+        })
+    }
+
+    /// Mute or unmute an entire track without affecting video or individual clip settings.
+    pub fn set_track_mute(&mut self, track_id: u64, muted: bool) -> Result<Project, ProjectError> {
+        self.apply_edit(|project| {
+            let index = project.track_index(track_id)?;
+            project.tracks[index].muted = muted;
+            Ok(())
         })
     }
 
@@ -277,7 +446,27 @@ impl Editor {
                 id,
                 kind,
                 layout: TrackLayout::Positioned,
+                muted: false,
             });
+            Ok(())
+        })
+    }
+
+    /// Removes an empty non-primary track. Media and populated tracks are not deleted.
+    pub fn remove_track(&mut self, track_id: u64) -> Result<Project, ProjectError> {
+        self.apply_edit(|project| {
+            if track_id == PRIMARY_TRACK_ID {
+                return Err(ProjectError::edit(
+                    "The primary video track cannot be removed",
+                ));
+            }
+            let index = project.track_index(track_id)?;
+            if project.clips.iter().any(|clip| clip.track_id == track_id) {
+                return Err(ProjectError::edit(format!(
+                    "track {track_id} is not empty; move or remove its clips first"
+                )));
+            }
+            project.tracks.remove(index);
             Ok(())
         })
     }
@@ -333,20 +522,7 @@ impl Editor {
         track_id: u64,
         start_ms: u64,
     ) -> Result<Project, ProjectError> {
-        self.apply_edit(|project| {
-            let index = project.clip_index(clip_id)?;
-            let clip = &project.clips[index];
-            if clip.track_id == track_id && clip.start_ms == start_ms {
-                return Ok(());
-            }
-            let source_track = project.track_index(clip.track_id)?;
-            let destination_track = project.track_index(track_id)?;
-            project.tracks[source_track].layout = TrackLayout::Positioned;
-            project.tracks[destination_track].layout = TrackLayout::Positioned;
-            project.clips[index].track_id = track_id;
-            project.clips[index].start_ms = start_ms;
-            Ok(())
-        })
+        self.apply_edit(|project| project.move_clip(clip_id, track_id, start_ms))
     }
 
     /// Selects a half-open source range, shifting followers only on a ripple track.
@@ -361,6 +537,85 @@ impl Editor {
         source_out_ms: u64,
     ) -> Result<Project, ProjectError> {
         self.apply_edit(|project| project.trim(clip_id, source_in_ms, source_out_ms))
+    }
+
+    /// Trims a timeline edge while preserving the opposite edge and other clips.
+    /// A changed edge puts its track in positioned mode.
+    pub fn trim_edge(
+        &mut self,
+        clip_id: u64,
+        edge: ClipEdge,
+        time_ms: u64,
+    ) -> Result<Project, ProjectError> {
+        self.apply_edit(|project| project.trim_edge(clip_id, edge, time_ms))
+    }
+
+    /// Splits a clip at an exact timeline millisecond, retaining the left ID.
+    /// Outgoing transitions follow the right segment; incoming transitions stay left.
+    pub fn split_clip(&mut self, clip_id: u64, time_ms: u64) -> Result<Project, ProjectError> {
+        self.apply_edit(|project| {
+            let index = project.clip_index(clip_id)?;
+            let clip = &project.clips[index];
+            let end = clip_end(clip.start_ms, clip.duration_ms)?;
+            if time_ms <= clip.start_ms || time_ms >= end {
+                return Err(ProjectError::edit(format!(
+                    "clip {clip_id}: split time must be strictly inside {}..{} ms",
+                    clip.start_ms, end
+                )));
+            }
+            let left_duration = time_ms - clip.start_ms;
+            let source_cut = clip.source_in_ms + left_duration;
+            let right_id = project.next_clip_id;
+            project.next_clip_id = next_id(right_id)?;
+            let mut right = clip.clone();
+            right.id = right_id;
+            right.start_ms = time_ms;
+            right.source_in_ms = source_cut;
+            right.duration_ms = end - time_ms;
+            let left = &mut project.clips[index];
+            left.source_out_ms = source_cut;
+            left.duration_ms = left_duration;
+            project.clips.insert(index + 1, right);
+            for transition in &mut project.transitions {
+                match &mut transition.kind {
+                    TransitionKind::CrossDissolve { from_clip_id, .. }
+                        if *from_clip_id == clip_id =>
+                    {
+                        *from_clip_id = right_id
+                    }
+                    TransitionKind::FadeOut { clip_id: bound } if *bound == clip_id => {
+                        *bound = right_id
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Removes a clip and its bound transitions, preserving the source media.
+    /// Ripple tracks close the gap; positioned tracks keep all other starts.
+    pub fn remove_clip(&mut self, clip_id: u64) -> Result<Project, ProjectError> {
+        self.apply_edit(|project| {
+            let index = project.clip_index(clip_id)?;
+            let track_id = project.clips[index].track_id;
+            let track = project.track_index(track_id)?;
+            project.clips.remove(index);
+            project
+                .transitions
+                .retain(|transition| match transition.kind {
+                    TransitionKind::CrossDissolve {
+                        from_clip_id,
+                        to_clip_id,
+                    } => from_clip_id != clip_id && to_clip_id != clip_id,
+                    TransitionKind::FadeIn { clip_id: bound }
+                    | TransitionKind::FadeOut { clip_id: bound } => bound != clip_id,
+                });
+            if project.tracks[track].layout == TrackLayout::Ripple {
+                project.reflow(track_id)?;
+            }
+            Ok(())
+        })
     }
 
     /// Moves a clip to its final zero-based index within a ripple track.
@@ -425,19 +680,7 @@ impl Editor {
         kind: TransitionKind,
         duration_ms: u64,
     ) -> Result<Project, ProjectError> {
-        self.apply_edit(|project| {
-            let id = project.next_transition_id;
-            project.next_transition_id = id
-                .checked_add(1)
-                .ok_or_else(|| ProjectError::edit("transition identifier overflow"))?;
-            project.transitions.push(Transition {
-                id,
-                start_ms: 0,
-                duration_ms,
-                kind,
-            });
-            Ok(())
-        })
+        self.apply_edit(|project| project.insert_transition(kind, duration_ms))
     }
 
     /// Changes the length of a transition while keeping its clip bindings.
@@ -504,16 +747,52 @@ impl Editor {
         project.next_title_id = active.project.next_title_id;
         project.next_transition_id = active.project.next_transition_id;
         write_project(&active.path, &project, SaveMode::Replace)?;
-        active.project = project.clone();
+        let previous = std::mem::replace(&mut active.project, project.clone());
+        active.redo.push(previous);
         active.undo.pop();
         self.revision = revision;
         Ok(project)
+    }
+
+    /// Reapplies the most recently undone edit, preserving allocated identifiers.
+    pub fn redo(&mut self) -> Result<Project, ProjectError> {
+        let active = self.active.as_mut().ok_or_else(no_active_project)?;
+        let mut project = active
+            .redo
+            .last()
+            .cloned()
+            .ok_or_else(|| ProjectError::edit("no timeline edit to redo"))?;
+        let revision = next_revision(self.revision)?;
+        project.next_clip_id = active.project.next_clip_id;
+        project.next_track_id = active.project.next_track_id;
+        project.next_title_id = active.project.next_title_id;
+        project.next_transition_id = active.project.next_transition_id;
+        write_project(&active.path, &project, SaveMode::Replace)?;
+        let previous = std::mem::replace(&mut active.project, project.clone());
+        active.undo.push(previous);
+        active.redo.pop();
+        self.revision = revision;
+        Ok(project)
+    }
+
+    /// Reports whether an undo/redo operation is available in this session.
+    pub fn history_availability(&self) -> (bool, bool) {
+        self.active.as_ref().map_or((false, false), |active| {
+            (!active.undo.is_empty(), !active.redo.is_empty())
+        })
     }
 
     /// Returns the active snapshot revision for this editor process.
     #[must_use]
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// The revision at which the active document was activated or replaced.
+    pub(crate) fn activation_revision(&self) -> Option<u64> {
+        self.active
+            .as_ref()
+            .map(|active| active.activation_revision)
     }
 
     /// Returns the path of the project that is currently active.
@@ -543,16 +822,12 @@ impl Editor {
         if project == active.project {
             return Ok(project);
         }
-        project.sort_clips();
-        project.validate_clips_and_titles()?;
-        let starts = project.resolve_transition_starts()?;
-        for (transition, start_ms) in project.transitions.iter_mut().zip(starts) {
-            transition.start_ms = start_ms;
-        }
+        project.normalize_edit()?;
         let revision = next_revision(self.revision)?;
         write_project(&active.path, &project, SaveMode::Replace)?;
         let previous = std::mem::replace(&mut active.project, project.clone());
         active.undo.push(previous);
+        active.redo.clear();
         self.revision = revision;
         Ok(project)
     }
@@ -560,9 +835,11 @@ impl Editor {
     fn activate(&mut self, path: PathBuf, project: Project, lock: File) -> Project {
         self.active = Some(ActiveProject {
             path,
+            activation_revision: self.revision,
             project: project.clone(),
             lock,
             undo: Vec::new(),
+            redo: Vec::new(),
         });
         project
     }
@@ -577,6 +854,7 @@ impl Project {
                 id: PRIMARY_TRACK_ID,
                 kind: TrackKind::Video,
                 layout: TrackLayout::Ripple,
+                muted: false,
             }],
             clips,
             titles: Vec::new(),
@@ -630,6 +908,12 @@ impl Project {
         let mut end_ms = 0;
         let mut ids = HashSet::new();
         for clip in &self.clips {
+            if clip.gain_percent > 200 {
+                return Err(ProjectError::edit(format!(
+                    "clip {} gain must be between 0 and 200 percent",
+                    clip.id
+                )));
+            }
             if clip.id == 0 || clip.id >= self.next_clip_id || !ids.insert(clip.id) {
                 return Err(ProjectError::edit(format!(
                     "invalid or duplicate clip identifier {}",
@@ -769,7 +1053,178 @@ impl Project {
             source_in_ms: 0,
             source_out_ms: media_duration_ms,
             media_duration_ms,
+            gain_percent: unity_gain(),
+            muted: false,
         });
+        Ok(())
+    }
+
+    /// Validate a proposed transition without mutating a live document or allocating a saved ID.
+    pub fn preview_add_transition(
+        &self,
+        kind: TransitionKind,
+        duration_ms: u64,
+    ) -> Result<Self, ProjectError> {
+        let mut candidate = self.clone();
+        candidate.insert_transition(kind, duration_ms)?;
+        candidate.normalize_edit()?;
+        Ok(candidate)
+    }
+
+    fn insert_transition(
+        &mut self,
+        kind: TransitionKind,
+        duration_ms: u64,
+    ) -> Result<(), ProjectError> {
+        let id = self.next_transition_id;
+        self.next_transition_id = id
+            .checked_add(1)
+            .ok_or_else(|| ProjectError::edit("transition identifier overflow"))?;
+        self.transitions.push(Transition {
+            id,
+            start_ms: 0,
+            duration_ms,
+            kind,
+        });
+        Ok(())
+    }
+
+    /// Computes a move using the same placement and transition validation as a committed edit.
+    pub fn preview_move_clip(
+        &self,
+        clip_id: u64,
+        track_id: u64,
+        start_ms: u64,
+    ) -> Result<Self, ProjectError> {
+        let mut candidate = self.clone();
+        candidate.move_clip(clip_id, track_id, start_ms)?;
+        candidate.normalize_edit()?;
+        Ok(candidate)
+    }
+
+    fn move_clip(
+        &mut self,
+        clip_id: u64,
+        track_id: u64,
+        start_ms: u64,
+    ) -> Result<(), ProjectError> {
+        let index = self.clip_index(clip_id)?;
+        let clip = &self.clips[index];
+        if clip.track_id == track_id && clip.start_ms == start_ms {
+            return Ok(());
+        }
+        let source_track = self.track_index(clip.track_id)?;
+        let destination_track = self.track_index(track_id)?;
+        self.tracks[source_track].layout = TrackLayout::Positioned;
+        self.tracks[destination_track].layout = TrackLayout::Positioned;
+        self.clips[index].track_id = track_id;
+        self.clips[index].start_ms = start_ms;
+        Ok(())
+    }
+
+    /// Computes the exact candidate timeline for an edge drag, without writing anything.
+    /// The same operation is applied by the editing backend on commit.
+    pub fn preview_trim_edge(
+        &self,
+        clip_id: u64,
+        edge: ClipEdge,
+        time_ms: u64,
+    ) -> Result<Self, ProjectError> {
+        let mut project = self.clone();
+        project.trim_edge(clip_id, edge, time_ms)?;
+        project.normalize_edit()?;
+        Ok(project)
+    }
+
+    fn trim_edge(
+        &mut self,
+        clip_id: u64,
+        edge: ClipEdge,
+        time_ms: u64,
+    ) -> Result<(), ProjectError> {
+        let index = self.clip_index(clip_id)?;
+        let clip = &self.clips[index];
+        let start = clip.start_ms;
+        let end = start + clip.duration_ms;
+        let track = self.track_index(clip.track_id)?;
+        let (lower, upper, original) = match edge {
+            ClipEdge::Start => {
+                let previous_end = self
+                    .clips
+                    .iter()
+                    .filter(|other| {
+                        other.track_id == clip.track_id
+                            && other.id != clip_id
+                            && other.start_ms < start
+                    })
+                    .map(|other| other.start_ms + other.duration_ms)
+                    .max()
+                    .unwrap_or(0);
+                (
+                    previous_end.max(start.saturating_sub(clip.source_in_ms)),
+                    end - 1,
+                    start,
+                )
+            }
+            ClipEdge::End => {
+                let next_start = self
+                    .clips
+                    .iter()
+                    .filter(|other| {
+                        other.track_id == clip.track_id
+                            && other.id != clip_id
+                            && other.start_ms >= end
+                    })
+                    .map(|other| other.start_ms)
+                    .min()
+                    .unwrap_or(u64::MAX);
+                (
+                    start + 1,
+                    next_start
+                        .min(start.saturating_add(clip.media_duration_ms - clip.source_in_ms)),
+                    end,
+                )
+            }
+        };
+        if time_ms == original {
+            return Ok(());
+        }
+        // Snap to the first whole millisecond at or after the nearest output frame.
+        // Source and collision bounds take priority if they are off the frame grid.
+        let fps = u128::from(self.settings.fps);
+        let frame = (u128::from(time_ms) * fps + 500) / 1_000;
+        let snapped = (frame * 1_000).div_ceil(fps).min(u128::from(u64::MAX)) as u64;
+        let target = snapped.clamp(lower, upper);
+        if target == original {
+            return Ok(());
+        }
+        let clip = &mut self.clips[index];
+        match edge {
+            ClipEdge::Start => {
+                clip.source_in_ms = if target >= start {
+                    clip.source_in_ms + (target - start)
+                } else {
+                    clip.source_in_ms - (start - target)
+                };
+                clip.start_ms = target;
+                clip.duration_ms = end - target;
+            }
+            ClipEdge::End => {
+                clip.duration_ms = target - start;
+                clip.source_out_ms = clip.source_in_ms + clip.duration_ms;
+            }
+        }
+        self.tracks[track].layout = TrackLayout::Positioned;
+        Ok(())
+    }
+
+    fn normalize_edit(&mut self) -> Result<(), ProjectError> {
+        self.sort_clips();
+        self.validate_clips_and_titles()?;
+        let starts = self.resolve_transition_starts()?;
+        for (transition, start_ms) in self.transitions.iter_mut().zip(starts) {
+            transition.start_ms = start_ms;
+        }
         Ok(())
     }
 
@@ -1078,9 +1533,35 @@ fn read_project(path: &Path) -> Result<Project, ProjectError> {
             .at(path, "open")
             .caused_by(error)
     };
-    let document: serde_json::Value =
+    let mut document: serde_json::Value =
         serde_json::from_reader(io::BufReader::new(file)).map_err(json_error)?;
     let version = document.get("version").and_then(serde_json::Value::as_u64);
+    // Older schemas have no audio properties, including in unknown extension fields.
+    if matches!(version, Some(1..=6)) {
+        if let Some(tracks) = document
+            .get_mut("tracks")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for track in tracks
+                .iter_mut()
+                .filter_map(serde_json::Value::as_object_mut)
+            {
+                track.remove("muted");
+            }
+        }
+        if let Some(clips) = document
+            .get_mut("clips")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for clip in clips
+                .iter_mut()
+                .filter_map(serde_json::Value::as_object_mut)
+            {
+                clip.remove("gain_percent");
+                clip.remove("muted");
+            }
+        }
+    }
     let project = match version {
         Some(1) => serde_json::from_value::<LegacyProject>(document)
             .map_err(json_error)?
@@ -1098,6 +1579,11 @@ fn read_project(path: &Path) -> Result<Project, ProjectError> {
         Some(5) => serde_json::from_value::<VersionFiveProject>(document)
             .map_err(json_error)?
             .upgrade(),
+        Some(6) => {
+            let mut project: Project = serde_json::from_value(document).map_err(json_error)?;
+            project.version = PROJECT_VERSION;
+            project
+        }
         Some(version) if version == u64::from(PROJECT_VERSION) => {
             serde_json::from_value(document).map_err(json_error)?
         }
@@ -1151,6 +1637,8 @@ impl LegacyProject {
                 source_in_ms: 0,
                 source_out_ms: clip.duration_ms,
                 media_duration_ms: clip.duration_ms,
+                gain_percent: unity_gain(),
+                muted: false,
             });
         }
         Ok(Project::with_primary_track(clips, next_clip_id))
@@ -1186,6 +1674,8 @@ impl VersionTwoProject {
                 source_in_ms: clip.source_in_ms,
                 source_out_ms: clip.source_out_ms,
                 media_duration_ms: clip.media_duration_ms,
+                gain_percent: unity_gain(),
+                muted: false,
             })
             .collect();
         Project::with_primary_track(clips, self.next_clip_id)
@@ -1251,6 +1741,27 @@ impl VersionFiveProject {
     }
 }
 
+fn new_project_path(path: &Path, operation: &str) -> Result<PathBuf, ProjectError> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| ProjectError::project("expected a project filename").at(path, operation))?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    let parent = parent.unwrap_or_else(|| Path::new("."));
+    let parent = parent.canonicalize().map_err(|error| {
+        ProjectError::project("cannot resolve project directory")
+            .at(path, operation)
+            .caused_by(error)
+    })?;
+    let path = parent.join(name);
+    require_project_path(&path)?;
+    if fs::symlink_metadata(&path).is_ok() {
+        return Err(project_exists(&path));
+    }
+    Ok(path)
+}
+
 enum SaveMode {
     Create,
     Replace,
@@ -1295,6 +1806,14 @@ struct ProbeOutput {
 #[derive(Deserialize)]
 struct ProbeStream {
     codec_type: Option<String>,
+    #[serde(default)]
+    disposition: ProbeDisposition,
+}
+
+#[derive(Default, Deserialize)]
+struct ProbeDisposition {
+    #[serde(default)]
+    attached_pic: u8,
 }
 
 #[derive(Deserialize)]
@@ -1302,7 +1821,34 @@ struct ProbeFormat {
     duration: Option<String>,
 }
 
+pub(crate) fn validate_import_paths(paths: &[PathBuf]) -> Result<(), ProjectError> {
+    if !(1..=MAX_IMPORT_PATHS).contains(&paths.len()) {
+        return Err(ProjectError::edit(format!(
+            "expected between 1 and {MAX_IMPORT_PATHS} media paths"
+        )));
+    }
+    if paths.iter().any(|path| !path.is_absolute()) {
+        return Err(ProjectError::edit("expected absolute media paths"));
+    }
+    let encoded = serde_json::to_vec(paths)
+        .map_err(|error| ProjectError::edit("media paths must be UTF-8").caused_by(error))?;
+    if encoded.len() > MAX_IMPORT_PATH_BYTES {
+        return Err(ProjectError::edit(
+            "media paths exceed the 48 KiB batch limit",
+        ));
+    }
+    Ok(())
+}
+
 fn read_source(path: &Path) -> Result<(PathBuf, u64), ProjectError> {
+    let path = resolve_source(path)?;
+    // Keep the legacy single-file import contract, including its original
+    // permissive treatment of video-only sources on audio tracks.
+    let info = probe_media(&path, Instant::now() + PROBE_TIMEOUT, false)?;
+    Ok((info.path, info.duration_ms))
+}
+
+pub(crate) fn resolve_source(path: &Path) -> Result<PathBuf, ProjectError> {
     let path = path.canonicalize().map_err(|error| {
         ProjectError::media(path, "cannot resolve source path").caused_by(error)
     })?;
@@ -1315,11 +1861,25 @@ fn read_source(path: &Path) -> Result<(PathBuf, u64), ProjectError> {
     if path.to_str().is_none() {
         return Err(ProjectError::media(&path, "source path must be UTF-8"));
     }
-    let media_duration_ms = probe_duration(&path)?;
-    Ok((path, media_duration_ms))
+    Ok(path)
 }
 
-fn probe_duration(path: &Path) -> Result<u64, ProjectError> {
+fn probe_media(
+    path: &Path,
+    batch_deadline: Instant,
+    strict: bool,
+) -> Result<MediaInfo, ProjectError> {
+    let started = Instant::now();
+    let deadline = batch_deadline.min(started + PROBE_TIMEOUT);
+    let timed_out = || {
+        ProjectError::media(
+            path,
+            "media probe timed out (per-file or total batch deadline)",
+        )
+    };
+    if deadline <= started {
+        return Err(timed_out());
+    }
     let io_error =
         |error| ProjectError::media(path, "cannot capture ffprobe output").caused_by(error);
     // Files let FFprobe write both streams without blocking on undrained pipes while we wait.
@@ -1332,7 +1892,7 @@ fn probe_duration(path: &Path) -> Result<u64, ProjectError> {
             "-protocol_whitelist",
             "file",
             "-show_entries",
-            "stream=codec_type:format=duration",
+            "stream=codec_type:stream_disposition=attached_pic:format=duration",
             "-of",
             "json",
             "-i",
@@ -1344,22 +1904,28 @@ fn probe_duration(path: &Path) -> Result<u64, ProjectError> {
         .spawn()
         .map_err(|error| ProjectError::media(path, "cannot launch ffprobe").caused_by(error))?;
 
-    let deadline = Instant::now() + PROBE_TIMEOUT;
     let status = loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let result = match probe.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if remaining.is_zero() => Err(ProjectError::media(
-                path,
-                format_args!(
-                    "ffprobe timed out after {} seconds",
-                    PROBE_TIMEOUT.as_secs()
-                ),
-            )),
-            Ok(None) => Ok(()),
-            Err(error) => {
-                Err(ProjectError::media(path, "cannot wait for ffprobe").caused_by(error))
+        let result = (|| {
+            if remaining.is_zero() {
+                return Err(timed_out());
             }
+            if stdout.metadata().map_err(io_error)?.len() > PROBE_OUTPUT_LIMIT
+                || stderr.metadata().map_err(io_error)?.len() > PROBE_OUTPUT_LIMIT
+            {
+                return Err(ProjectError::media(
+                    path,
+                    "ffprobe output exceeds the size limit",
+                ));
+            }
+            probe.try_wait().map_err(|error| {
+                ProjectError::media(path, "cannot wait for ffprobe").caused_by(error)
+            })
+        })();
+        let result = match result {
+            Ok(Some(status)) => break status,
+            Ok(None) => Ok(()),
+            Err(error) => Err(error),
         };
         if let Err(error) = result {
             let _ = probe.kill();
@@ -1369,6 +1935,14 @@ fn probe_duration(path: &Path) -> Result<u64, ProjectError> {
         thread::sleep(PROBE_POLL_INTERVAL.min(remaining));
     };
 
+    if stdout.metadata().map_err(io_error)?.len() > PROBE_OUTPUT_LIMIT
+        || stderr.metadata().map_err(io_error)?.len() > PROBE_OUTPUT_LIMIT
+    {
+        return Err(ProjectError::media(
+            path,
+            "ffprobe output exceeds the size limit",
+        ));
+    }
     if !status.success() {
         let diagnostic = read_probe_output(&mut stderr).map_err(io_error)?;
         let diagnostic = String::from_utf8_lossy(&diagnostic);
@@ -1381,11 +1955,15 @@ fn probe_duration(path: &Path) -> Result<u64, ProjectError> {
     let output = read_probe_output(&mut stdout).map_err(io_error)?;
     let probe: ProbeOutput = serde_json::from_slice(&output)
         .map_err(|error| ProjectError::media(path, "invalid ffprobe output").caused_by(error))?;
-    if !probe
+    let has_audio = probe
         .streams
         .iter()
-        .any(|stream| matches!(stream.codec_type.as_deref(), Some("video" | "audio")))
-    {
+        .any(|stream| stream.codec_type.as_deref() == Some("audio"));
+    let has_video = probe.streams.iter().any(|stream| {
+        stream.codec_type.as_deref() == Some("video")
+            && (!strict || stream.disposition.attached_pic == 0)
+    });
+    if !has_audio && !has_video {
         return Err(ProjectError::media(path, "no audio or video stream found"));
     }
 
@@ -1396,7 +1974,14 @@ fn probe_duration(path: &Path) -> Result<u64, ProjectError> {
         .filter(|seconds| *seconds > 0.0)
         .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
         .and_then(|duration| u64::try_from(duration.as_millis().max(1)).ok());
-    duration_ms.ok_or_else(|| ProjectError::media(path, "no positive, finite duration found"))
+    let duration_ms = duration_ms
+        .ok_or_else(|| ProjectError::media(path, "no positive, finite duration found"))?;
+    Ok(MediaInfo {
+        path: path.to_owned(),
+        duration_ms,
+        has_audio,
+        has_video,
+    })
 }
 
 fn read_probe_output(file: &mut File) -> io::Result<Vec<u8>> {
@@ -1787,12 +2372,25 @@ mod tests {
             from_clip_id: 1,
             to_clip_id: 2,
         };
+        assert!(
+            editor
+                .timeline()
+                .unwrap()
+                .preview_add_transition(dissolve, 200)
+                .is_err()
+        );
         let no_handles = editor.add_transition(dissolve, 200).unwrap_err();
         assert!(no_handles.to_string().contains("unused source"));
         editor.trim(1, 100, 800).unwrap();
         let trimmed = editor.trim(2, 100, 500).unwrap();
 
+        let before_preview = fs::read(&path).unwrap();
+        let revision_before_preview = editor.revision();
+        let proposed = trimmed.preview_add_transition(dissolve, 201).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before_preview);
+        assert_eq!(editor.revision(), revision_before_preview);
         let dissolved = editor.add_transition(dissolve, 201).unwrap();
+        assert_eq!(proposed, dissolved);
         let first = dissolved.transitions[0];
         assert_eq!((first.start_ms, first.duration_ms), (600, 201));
         assert_eq!(dissolved.clips, trimmed.clips);
@@ -2033,6 +2631,8 @@ mod tests {
                 source_in_ms: 0,
                 source_out_ms: 1,
                 media_duration_ms: u64::MAX,
+                gain_percent: unity_gain(),
+                muted: false,
             },
             Clip {
                 id: 2,
@@ -2043,6 +2643,8 @@ mod tests {
                 source_in_ms: 0,
                 source_out_ms: 1,
                 media_duration_ms: 1,
+                gain_percent: unity_gain(),
+                muted: false,
             },
         ];
         write_project(&path, &project, SaveMode::Replace).expect("save large media duration");

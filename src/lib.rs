@@ -6,6 +6,7 @@ pub mod jobs;
 /// Editing state, project storage, and timeline data.
 #[path = "project.rs"]
 pub mod model;
+pub mod recent;
 mod render;
 pub mod rpc;
 pub mod session;

@@ -7,11 +7,73 @@ use ave::rpc::{Client, ClientError};
 use ave::settings::RenderSettings;
 use rune::tok::{Theme, type_};
 use rune::{
-    Align, Color, El, Latest, MediaSource, Player, PlayerState, SurfaceFit, Tx, Waker, col, el,
-    row, text,
+    Align, Color, El, Icon, Latest, MediaSource, Player, PlayerState, SurfaceFit, Tx, Waker, col,
+    el, icon, row, text,
 };
 
-use crate::{State, button};
+use crate::{State, button, button_content};
+
+// Original compact transport symbols, rendered as vectors rather than font glyphs.
+static PLAY: Icon = Icon {
+    name: "ave-play",
+    view: 24.0,
+    body: r#"<path d="M8 4 L21 12 L8 20 Z" fill="currentColor"/>"#,
+};
+static PAUSE: Icon = Icon {
+    name: "ave-pause",
+    view: 24.0,
+    body: r#"<rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor"/><rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor"/>"#,
+};
+static PREVIOUS: Icon = Icon {
+    name: "ave-previous-frame",
+    view: 24.0,
+    body: r#"<path d="M18 5 L8 12 L18 19 Z M4 5 H6 V19 H4 Z" fill="currentColor"/>"#,
+};
+static NEXT: Icon = Icon {
+    name: "ave-next-frame",
+    view: 24.0,
+    body: r#"<path d="M6 5 L16 12 L6 19 Z M18 5 H20 V19 H18 Z" fill="currentColor"/>"#,
+};
+static RESTART: Icon = Icon {
+    name: "ave-restart",
+    view: 24.0,
+    body: r#"<path d="M5 10 A8 8 0 1 1 6 17 M5 10 V4 M5 10 H11" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>"#,
+};
+
+fn transport_button(
+    key: &str,
+    symbol: &'static Icon,
+    label: &str,
+    help: &str,
+    disabled: bool,
+    primary: bool,
+    palette: &Theme,
+) -> El {
+    let color = if disabled {
+        palette.text_secondary
+    } else if primary {
+        crate::appearance::accent_ink(palette)
+    } else {
+        palette.text
+    };
+    let mut control = button_content(key, disabled, palette)
+        .size(if primary { 42.0 } else { 32.0 }, 32.0)
+        .px(0.0)
+        .radius(6.0)
+        .label(label)
+        .help(help)
+        .press_on_return()
+        .child(
+            icon(symbol, if primary { 20.0 } else { 16.0 })
+                .color(color)
+                .a11y_hidden(),
+        );
+    if primary && !disabled {
+        let face = crate::appearance::accent(palette);
+        control = control.fill(face).hover_fill(face.mix(palette.text, 0.12));
+    }
+    control
+}
 
 const CHECK_INTERVAL: Duration = Duration::from_millis(400);
 
@@ -28,7 +90,10 @@ enum Status {
     #[default]
     Empty,
     Starting,
-    Running(u64),
+    Running {
+        id: u64,
+        progress: Option<u8>,
+    },
     Cancelling,
     Stale {
         refresh_required: bool,
@@ -70,7 +135,7 @@ impl Preview {
     }
 
     pub(super) fn cancel(&mut self, client: &Client) {
-        if let Status::Running(id) = self.status {
+        if let Status::Running { id, .. } = self.status {
             self.status = Status::Cancelling;
             self.next_check = None;
             self.request
@@ -84,7 +149,11 @@ impl Preview {
         }
     }
 
-    fn toggle_playback(&self) {
+    pub(super) fn can_playback(&self) -> bool {
+        matches!(&self.status, Status::Ready { playback, .. } if !matches!(playback, PlayerState::Failed(_)))
+    }
+
+    pub(super) fn toggle_playback(&self) {
         if let Status::Ready { player, .. } = &self.status {
             if player.is_playing() {
                 player.pause();
@@ -128,6 +197,13 @@ impl Preview {
         }
     }
 
+    pub(super) fn clear(&mut self) {
+        self.pause();
+        self.request.cancel();
+        self.next_check = None;
+        self.status = Status::Empty;
+    }
+
     pub(super) fn invalidate(&mut self, refresh_required: bool) {
         if matches!(self.status, Status::Empty | Status::Message(_)) {
             return;
@@ -155,10 +231,25 @@ impl Preview {
         }
     }
 
+    pub(super) fn thumbnail_key(&self) -> Option<crate::thumbnails::Key> {
+        if let Status::Ready {
+            player,
+            playback: PlayerState::Failed(_),
+            ..
+        } = &self.status
+            && let MediaSource::File(path) = player.source()
+        {
+            return Some(crate::thumbnails::Key {
+                path: path.clone(),
+                time_ms: 0,
+            });
+        }
+        None
+    }
     pub(super) fn settled(&self) -> bool {
         !matches!(
             self.status,
-            Status::Starting | Status::Running(_) | Status::Cancelling
+            Status::Starting | Status::Running { .. } | Status::Cancelling
         )
     }
 
@@ -171,7 +262,7 @@ impl Preview {
             let remaining = next.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 self.next_check = None;
-                if let Status::Running(id) | Status::Ready { id, .. } = self.status {
+                if let Status::Running { id, .. } | Status::Ready { id, .. } = self.status {
                     self.request
                         .request((client.clone(), id), |(client, id)| client.job_status(id));
                 }
@@ -219,12 +310,16 @@ impl Preview {
         match job.state {
             JobState::Running => {
                 self.next_check = Some(Instant::now() + CHECK_INTERVAL);
-                if let Status::Running(id) = self.status
+                if let Status::Running { id, progress } = self.status
                     && id == job.id
+                    && progress == job.progress_percent
                 {
                     return false;
                 }
-                self.status = Status::Running(job.id);
+                self.status = Status::Running {
+                    id: job.id,
+                    progress: job.progress_percent,
+                };
             }
             JobState::Succeeded => {
                 self.next_check = Some(Instant::now() + CHECK_INTERVAL);
@@ -270,7 +365,17 @@ impl Preview {
 }
 
 /// Show the current revision's preview and transport beside the inspector.
+#[cfg(test)]
 pub(super) fn view(state: &State, compact: bool, palette: &Theme) -> El {
+    view_sized(state, compact, palette, 720.0, 444.0)
+}
+pub(super) fn view_sized(
+    state: &State,
+    compact: bool,
+    palette: &Theme,
+    viewer_width: f32,
+    upper_height: f32,
+) -> El {
     let preview = &state.preview;
     let render_disabled = state.busy
         || state.refresh_required
@@ -280,19 +385,21 @@ pub(super) fn view(state: &State, compact: bool, palette: &Theme) -> El {
         .key("preview-header")
         .w_full()
         .h(44.0)
-        .px(12.0)
+        .px(if compact { 8.0 } else { 12.0 })
         .items_center()
-        .gap(8.0)
+        .gap(if compact { 4.0 } else { 8.0 })
         .fill(palette.card)
         .child(
             text("Preview")
                 .key("preview-heading")
                 .role("heading")
                 .grow(1.0)
+                .min_w(0.0)
+                .truncate()
                 .font(type_::TITLE)
                 .color(palette.text),
         );
-    let rendering = matches!(preview.status, Status::Running(_));
+    let rendering = matches!(preview.status, Status::Running { .. });
     if rendering {
         header = header.child(
             button("cancel-preview", "Cancel", false, palette)
@@ -313,25 +420,68 @@ pub(super) fn view(state: &State, compact: bool, palette: &Theme) -> El {
         );
     }
 
+    header = header.child(
+        button(
+            "open-export",
+            if !compact && !state.export.settled() {
+                "Exporting…"
+            } else {
+                "Export"
+            },
+            state.snapshot.is_none() && !state.export.has_job(),
+            palette,
+        )
+        .h(28.0)
+        .label("Open export panel")
+        .on_press(|state: &mut State| state.show_panel(crate::EditorPanel::Export)),
+    );
+
+    let ratio = state.snapshot.as_ref().map_or(16.0 / 9.0, |s| {
+        s.project.settings.width as f32 / s.project.settings.height.max(1) as f32
+    });
+    let stage_height = (upper_height - 88.0).max(40.0);
+    let pad = if stage_height < 160.0 { 5.0 } else { 12.0 };
+    let avail_w = (viewer_width - 2.0 * pad).max(32.0);
+    let avail_h = (stage_height - 2.0 * pad).max(32.0);
+    let aperture_w = avail_w.min(avail_h * ratio);
+    let aperture_h = aperture_w / ratio;
+    let short = aperture_h < 138.0;
+    let mut aperture = col()
+        .key("preview-aperture")
+        .size(aperture_w, aperture_h)
+        .min_h(0.0)
+        .radius(3.0)
+        .clip_rounded(3.0)
+        .fill(crate::appearance::aperture(palette))
+        .border(1.0, palette.separator)
+        .center();
     let mut stage = col()
         .key("preview-stage")
         .grow(1.0)
         .min_h(0.0)
         .w_full()
-        .fill(Color::BLACK)
+        .fill(palette.bg)
         .center();
+    let mut output = None;
     let mut playing = false;
     let mut can_play = false;
     let mut format = None;
+    let progress_label = match &preview.status {
+        Status::Running {
+            progress: Some(percent),
+            ..
+        } => Some(format!("Rendering preview… {percent}%")),
+        _ => None,
+    };
     let status = match &preview.status {
         Status::Empty if state.busy => "Loading timeline…",
         Status::Empty if state.snapshot.is_none() => "Open a project to preview it.",
         Status::Empty if !state.has_renderable_timeline() => {
-            "Add a clip or title to render a preview."
+            "Add your first media. Drop files here or choose Add media."
         }
         Status::Empty => "Render the timeline to preview it.",
         Status::Starting => "Starting preview…",
-        Status::Running(_) => "Rendering preview…",
+        Status::Running { .. } => progress_label.as_deref().unwrap_or("Rendering preview…"),
         Status::Cancelling => "Cancelling preview…",
         Status::Stale {
             refresh_required: true,
@@ -347,21 +497,20 @@ pub(super) fn view(state: &State, compact: bool, palette: &Theme) -> El {
             ..
         } => {
             playing = player.is_playing();
-            can_play = !state.busy && !matches!(playback, PlayerState::Failed(_));
+            can_play = !state.busy
+                && !state.refresh_required
+                && !matches!(playback, PlayerState::Failed(_));
             format = Some(format!(
                 "{} × {} at {} fps",
                 settings.width, settings.height, settings.fps,
             ));
             if let PlayerState::Failed(error) = playback {
                 if let MediaSource::File(path) = player.source() {
-                    stage = stage.child(
-                        stage_text("preview-output", path.to_string_lossy().as_ref())
-                            .label("Rendered preview file"),
-                    );
+                    output = Some(path.clone());
                 }
                 error
             } else {
-                stage = stage.child(
+                aperture = aperture.fill(Color::BLACK).child(
                     el().key("preview-video")
                         .label("Rendered timeline preview")
                         .w_full()
@@ -382,10 +531,233 @@ pub(super) fn view(state: &State, compact: bool, palette: &Theme) -> El {
         &preview.status,
         Status::Ready { playback, .. } if !matches!(playback, PlayerState::Failed(_))
     );
+    let stage_render = !render_disabled && !matches!(preview.status, Status::Ready { .. });
+    let stage_import = state.snapshot.is_some()
+        && !state.has_renderable_timeline()
+        && !state.busy
+        && !state.refresh_required
+        && !state.media_dialog_open
+        && !state.document_dialog_open
+        && !state.export.choosing();
+    // Leave a focused render button's normal Space activation intact.
+    if stage_import {
+        let track_id = state.importer.target();
+        stage = stage
+            .on_drop_hover(move |s: &mut State, over, _| {
+                s.importer.hover_track = if over { Some(track_id) } else { None }
+            })
+            .on_drop_files(move |s: &mut State, paths, _| s.stage_drop(track_id, paths));
+    }
+    if !stage_render && !stage_import {
+        stage = stage
+            .focusable(true)
+            .on_key(State::timeline_playback_shortcut);
+    }
+    let heading = match &preview.status {
+        Status::Empty if state.busy => "Loading timeline",
+        Status::Empty if state.snapshot.is_none() => "No project open",
+        Status::Empty if !state.has_renderable_timeline() => "Add your first media",
+        Status::Empty => "Preview not rendered",
+        Status::Starting | Status::Running { .. } => "Rendering preview",
+        Status::Cancelling => "Cancelling preview",
+        Status::Stale { .. } => "Preview is out of date",
+        Status::Message(_) => "Preview unavailable",
+        Status::Ready { .. } => "Preview rendered",
+    };
     if !video_available {
-        stage = stage.child(stage_text("preview-status", status));
+        let detail = if stage_import {
+            format!(
+                "Drop files here or browse. Review before appending to {}.",
+                crate::importer::track_name(state, state.importer.target())
+            )
+        } else {
+            status.to_owned()
+        };
+        let mut card = col()
+            .key("preview-state-card")
+            .w_full()
+            .max_w(360.0)
+            .padding(if short { 4.0 } else { 14.0 })
+            .gap(if short { 4.0 } else { 8.0 })
+            .items_center()
+            .child(
+                text(heading)
+                    .key("preview-state-heading")
+                    .font(rune::tok::TextStyle::new(
+                        if short { 13.0 } else { 18.0 },
+                        650.0,
+                    ))
+                    .color(palette.text),
+            )
+            .child(if short {
+                el().key("preview-status").label(detail.clone())
+            } else {
+                text(detail)
+                    .key("preview-status")
+                    .w_full()
+                    .align(Align::Center)
+                    .wrap_anywhere()
+                    .font(type_::BODY)
+                    .color(palette.text_secondary)
+            });
+        if let Some(path) = &output {
+            let display = path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy();
+            card = card
+                .fill(palette.card)
+                .radius(8.0)
+                .border(1.0, palette.card_border)
+                .child(
+                    text(format!("Output: {display}"))
+                        .key("preview-output")
+                        .w_full()
+                        .truncate()
+                        .help(path.display().to_string())
+                        .label(format!("Rendered preview file: {}", path.display()))
+                        .font(type_::BODY)
+                        .color(palette.text),
+                )
+                .child(
+                    text(path.display().to_string())
+                        .w_full()
+                        .wrap_anywhere()
+                        .selectable(true)
+                        .font(type_::LABEL)
+                        .color(palette.text_secondary),
+                );
+        }
+        if let Some(f) = format
+            .as_ref()
+            .filter(|_| matches!(preview.status, Status::Ready { .. }))
+        {
+            card = card.child(text(f).font(type_::LABEL).color(palette.text_secondary));
+        }
+        if stage_render {
+            card = card.child(
+                crate::importer::add_button(
+                    "render-preview-stage",
+                    "Render preview",
+                    false,
+                    palette,
+                )
+                .on_press(State::render_preview),
+            );
+        } else if stage_import {
+            card = card.child(
+                crate::importer::add_button("import-preview-stage", "Add media…", false, palette)
+                    .on_press_tx(State::import_media),
+            );
+        }
+        let still = if let Some(key) = preview.thumbnail_key() {
+            state.thumbnails.get(&key).map(|pixels| {
+                (
+                    pixels,
+                    "Rendered first frame · Playback unavailable".to_owned(),
+                )
+            })
+        } else if matches!(
+            preview.status,
+            Status::Empty
+                | Status::Stale {
+                    refresh_required: false
+                }
+        ) {
+            state.snapshot.as_ref().and_then(|s| {
+                s.project
+                    .clips
+                    .iter()
+                    .filter(|c| {
+                        s.project
+                            .tracks
+                            .iter()
+                            .any(|t| t.id == c.track_id && t.kind == ave::model::TrackKind::Video)
+                    })
+                    .min_by_key(|c| (state.selected != Some(c.id), c.id))
+                    .and_then(|c| {
+                        state
+                            .thumbnails
+                            .get(&crate::thumbnails::Key::clip(c))
+                            .map(|pixels| {
+                                (
+                                    pixels,
+                                    format!(
+                                        "Source still · {} · Timeline not rendered",
+                                        c.path
+                                            .file_name()
+                                            .unwrap_or(c.path.as_os_str())
+                                            .to_string_lossy()
+                                    ),
+                                )
+                            })
+                    })
+            })
+        } else {
+            None
+        };
+        if let Some((pixels, caption)) = still.filter(|_| !short) {
+            aperture = aperture
+                .fill(Color::BLACK)
+                .child(
+                    el().key("preview-source-still")
+                        .absolute(0.0, 0.0)
+                        .size(aperture_w, aperture_h)
+                        .pixels_fit(pixels, SurfaceFit::Fit)
+                        .a11y_hidden(),
+                )
+                .child(
+                    row()
+                        .key("preview-still-caption")
+                        .absolute(0.0, aperture_h - 38.0)
+                        .size(aperture_w, 38.0)
+                        .px(8.0)
+                        .gap(6.0)
+                        .items_center()
+                        .fill(Color::BLACK.alpha(0.85))
+                        .child(
+                            text(caption)
+                                .key("preview-state-heading")
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate()
+                                .color(Color::WHITE)
+                                .font(type_::LABEL),
+                        )
+                        .child(if stage_render {
+                            crate::importer::add_button(
+                                "render-preview-stage",
+                                "Render preview",
+                                false,
+                                palette,
+                            )
+                            .on_press(State::render_preview)
+                        } else {
+                            if let Some(path) = &output {
+                                text(path.display().to_string())
+                                    .selectable(true)
+                                    .key("preview-output")
+                                    .w(150.0)
+                                    .truncate()
+                                    .color(Color::WHITE)
+                                    .font(type_::LABEL)
+                                    .help(format!("{} · {}", status, path.display()))
+                                    .label(format!(
+                                        "Rendered preview file: {}. {}",
+                                        path.display(),
+                                        status
+                                    ))
+                            } else {
+                                el().key("preview-status").label(status)
+                            }
+                        }),
+                );
+        } else {
+            aperture = aperture.child(card);
+        }
     }
 
+    stage = stage.child(aperture);
     let timecode = format!(
         "{} / {}",
         elapsed_time(state.playhead_ms()),
@@ -397,13 +769,79 @@ pub(super) fn view(state: &State, compact: bool, palette: &Theme) -> El {
         timecode.clone()
     };
     let transport_padding = if compact { 8.0 } else { 12.0 };
+    let mut controls = row()
+        .key("preview-controls")
+        .gap(6.0)
+        .items_center()
+        .child(
+            transport_button(
+                "previous-frame",
+                &PREVIOUS,
+                "Previous frame",
+                "Pause and step back one output frame",
+                state.busy || state.refresh_required || state.playhead_ms() == 0,
+                false,
+                palette,
+            )
+            .on_press_tx(|state: &mut State, tx| {
+                state.step_playhead(-1);
+                tx.scroll_into_view_in("cut-horizontal-scroll", "cut-playhead");
+            }),
+        )
+        .child(
+            transport_button(
+                "preview-play-pause",
+                if playing { &PAUSE } else { &PLAY },
+                if playing { "Pause" } else { "Play" },
+                if playing {
+                    "Pause (Space)"
+                } else {
+                    "Play (Space)"
+                },
+                !can_play,
+                true,
+                palette,
+            )
+            .on_press(|state: &mut State| state.preview.toggle_playback()),
+        )
+        .child(
+            transport_button(
+                "next-frame",
+                &NEXT,
+                "Next frame",
+                "Pause and step forward one output frame",
+                state.busy
+                    || state.refresh_required
+                    || state.playhead_ms() >= state.timeline_duration_ms(),
+                false,
+                palette,
+            )
+            .on_press_tx(|state: &mut State, tx| {
+                state.step_playhead(1);
+                tx.scroll_into_view_in("cut-horizontal-scroll", "cut-playhead");
+            }),
+        );
+    if !compact {
+        controls = controls.child(
+            transport_button(
+                "restart-preview",
+                &RESTART,
+                "Restart playback",
+                "Restart from the beginning",
+                !can_play,
+                false,
+                palette,
+            )
+            .on_press(|state: &mut State| state.preview.restart()),
+        );
+    }
     let mut transport = row()
         .key("preview-transport")
         .w_full()
-        .h(40.0)
+        .h(44.0)
         .px(transport_padding)
-        .items_center()
         .gap(6.0)
+        .items_center()
         .fill(palette.card)
         .child(
             text(visible_timecode)
@@ -413,35 +851,29 @@ pub(super) fn view(state: &State, compact: bool, palette: &Theme) -> El {
                 .min_w(0.0)
                 .truncate()
                 .font(type_::MONO_CAPTION)
-                .color(palette.text_secondary),
+                .color(palette.text),
         )
-        .child(
-            button(
-                "preview-play-pause",
-                if playing { "Pause" } else { "Play" },
-                !can_play,
-                palette,
-            )
-            .h(28.0)
-            .px(transport_padding)
-            .press_scale(0.97)
-            .on_press(|state: &mut State| state.preview.toggle_playback()),
-        )
-        .child(
-            button("restart-preview", "Restart", !can_play, palette)
-                .h(28.0)
-                .px(transport_padding)
-                .press_scale(0.97)
-                .on_press(|state: &mut State| state.preview.restart()),
-        );
-    if video_available && !compact {
+        .child(controls);
+    if !compact {
+        let transport_status = if video_available {
+            status
+        } else {
+            match &preview.status {
+                Status::Empty => "Not rendered",
+                Status::Starting | Status::Running { .. } => "Rendering",
+                Status::Stale { .. } => "Out of date",
+                Status::Ready { .. } | Status::Message(_) => "Unavailable",
+                Status::Cancelling => "Cancelling",
+            }
+        };
         transport = transport.child(
-            text(status)
-                .key("preview-status")
-                .min_w(0.0)
-                .truncate()
-                .font(type_::LABEL)
-                .color(palette.text_secondary),
+            row().grow(1.0).min_w(0.0).justify_end().child(
+                text(transport_status)
+                    .key("preview-transport-status")
+                    .truncate()
+                    .font(type_::LABEL)
+                    .color(palette.text_secondary),
+            ),
         );
     }
     if let Some(format) = format.filter(|_| !compact) {
@@ -465,17 +897,6 @@ pub(super) fn view(state: &State, compact: bool, palette: &Theme) -> El {
         .child(transport)
 }
 
-fn stage_text(key: &str, content: &str) -> El {
-    text(content)
-        .key(key)
-        .w_full()
-        .px(16.0)
-        .wrap_anywhere()
-        .font(type_::BODY)
-        .color(Color::WHITE.alpha(0.72))
-        .align(Align::Center)
-}
-
 fn to_milliseconds(seconds: f64) -> u64 {
     (seconds * 1_000.0).round() as u64
 }
@@ -485,4 +906,55 @@ fn elapsed_time(milliseconds: u64) -> String {
     let seconds = milliseconds / 1_000 % 60;
     let remainder = milliseconds % 1_000;
     format!("{minutes:02}:{seconds:02}.{remainder:03}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Cx, Env, Key, KeyEvent, Mods, Runtime, TextEdit, text_input};
+    #[test]
+    fn viewer_space_is_scoped_and_respects_text_and_dialog_focus() {
+        fn view(state: &State, _: &mut Cx<State>) -> El {
+            let theme = rune::tok::theme(true);
+            col()
+                .child(
+                    text_input(&state.document_path, type_::BODY)
+                        .key("edit-test")
+                        .h(36.0)
+                        .on_edit(|s: &mut State| &mut s.document_path),
+                )
+                .child(super::view(state, false, &theme))
+        }
+        let mut state = State::new();
+        state.document_path = TextEdit::new("test");
+        let mut rt = Runtime::new(state, view, (720.0, 480.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let space = || KeyEvent {
+            key: Key::Text(" ".into()),
+            mods: Mods::default(),
+        };
+        let (x, y) = rt.find("edit-test").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.016);
+        rt.key(space());
+        rt.frame(0.016);
+        assert!(rt.state.notice.is_none());
+        let (x, y) = rt.find("preview-stage").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.016);
+        rt.key(space());
+        rt.frame(0.016);
+        assert_eq!(
+            rt.state.notice.as_deref(),
+            Some("Render a preview before playing.")
+        );
+        rt.state.notice = None;
+        rt.state.document_dialog_open = true;
+        rt.key(space());
+        rt.frame(0.016);
+        assert!(rt.state.notice.is_none());
+        assert!(rt.find("preview-play-pause").is_some());
+    }
 }

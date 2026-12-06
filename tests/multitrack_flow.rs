@@ -113,10 +113,10 @@ fn v2_timeline_migrates_and_multitrack_edits_are_atomic_and_undoable() {
     let server = Server::start(root);
     let client = server.client();
     let migrated = server.call(&["open", "legacy.json"]);
-    assert_eq!(migrated["version"], 6);
+    assert_eq!(migrated["version"], 7);
     assert_eq!(
         migrated["tracks"],
-        json!([{"id": 1, "kind": "video", "layout": "ripple"}])
+        json!([{"id": 1, "kind": "video", "layout": "ripple", "muted": false}])
     );
     assert_eq!(migrated["next_clip_id"], 13);
     assert_eq!(migrated["clips"][0]["track_id"], 1);
@@ -133,7 +133,7 @@ fn v2_timeline_migrates_and_multitrack_edits_are_atomic_and_undoable() {
     let added = server.call(&["add-track", "video"]);
     assert_eq!(
         added["tracks"][1],
-        json!({"id": 2, "kind": "video", "layout": "positioned"})
+        json!({"id": 2, "kind": "video", "layout": "positioned", "muted": false})
     );
     assert!(matches!(
         client.edit(
@@ -415,5 +415,324 @@ fn multitrack_render_preserves_gaps_layer_order_and_overlapping_audio() {
     assert!(
         blue > 180 && red < 50 && green < 50,
         "expected reordered blue, got [{red}, {green}, {blue}]"
+    );
+
+    // A muted track is silent without changing the other track's volume or video.
+    server.call(&["set-track-mute", "3", "true"]);
+    server.call(&["export", "muted-track.mp4", "--wait"]);
+    let muted = decode_audio(root, "muted-track.mp4");
+    assert!((tone_level(&muted, 900, 440.0) - base_only).abs() < 0.02);
+    assert!(tone_level(&muted, 900, 660.0) < 0.01);
+    server.call(&["set-track-mute", "3", "false"]);
+    server.call(&["set-clip-audio", "1", "--gain-percent", "0"]);
+    server.call(&["export", "zero-gain.mp4", "--wait"]);
+    let zero = decode_audio(root, "zero-gain.mp4");
+    assert!(tone_level(&zero, 900, 440.0) < 0.01);
+    assert!((tone_level(&zero, 900, 660.0) - audio_only).abs() < 0.02);
+}
+
+#[test]
+fn edge_trim_previews_and_commits_match_and_keep_other_clips_fixed() {
+    use ave::model::{ClipEdge, TrackLayout};
+    let fixture = TempDir::with_prefix_in("ave-edge-", "/tmp").unwrap();
+    let root = fixture.path();
+    fs::write(
+        root.join("edit.json"),
+        json!({"version": 2, "next_clip_id": 3, "clips": [
+            {"id": 1, "path": root.join("first.mov"), "start_ms": 0, "duration_ms": 400,
+             "source_in_ms": 100, "source_out_ms": 500, "media_duration_ms": 900},
+            {"id": 2, "path": root.join("second.mov"), "start_ms": 400, "duration_ms": 200,
+             "source_in_ms": 100, "source_out_ms": 300, "media_duration_ms": 700}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let server = Server::start(root);
+    let client = server.client();
+    server.call(&["open", "edit.json"]);
+    let original = client.snapshot().unwrap();
+    let unchanged = client
+        .edit(
+            TimelineEdit::TrimEdge {
+                clip_id: 1,
+                edge: ClipEdge::End,
+                time_ms: 400,
+            },
+            Some(&original.revision),
+        )
+        .unwrap();
+    assert_eq!(unchanged.revision, original.revision);
+    let preview = original
+        .project
+        .preview_trim_edge(1, ClipEdge::Start, 111)
+        .unwrap();
+    assert_eq!(preview.clips[0].start_ms, 100);
+    assert_eq!(preview.clips[0].source_in_ms, 200);
+    assert_eq!(preview.clips[0].source_out_ms, 500);
+    assert_eq!(preview.tracks[0].layout, TrackLayout::Positioned);
+    assert_eq!(preview.clips[1], original.project.clips[1]);
+    let edited = client
+        .edit(
+            TimelineEdit::TrimEdge {
+                clip_id: 1,
+                edge: ClipEdge::Start,
+                time_ms: 111,
+            },
+            Some(&original.revision),
+        )
+        .unwrap();
+    assert_eq!(edited.project, preview);
+    assert!(matches!(
+        client.edit(
+            TimelineEdit::TrimEdge {
+                clip_id: 1,
+                edge: ClipEdge::End,
+                time_ms: 200
+            },
+            Some(&original.revision)
+        ),
+        Err(ClientError::Server { code: -32005, .. })
+    ));
+    let undo = client
+        .edit(TimelineEdit::Undo, Some(&edited.revision))
+        .unwrap();
+    assert_eq!(undo.project, original.project);
+    let shrunk = server.call(&["trim-edge", "1", "end", "250"]);
+    assert_eq!(shrunk["clips"][0]["duration_ms"], 267);
+    let extended = server.call(&["trim-edge", "1", "end", "99999"]);
+    assert_eq!(extended["clips"][0]["duration_ms"], 400);
+    // First clip leaves no gap for the second clip's left extension.
+    let blocked = server.call(&["trim-edge", "2", "start", "100"]);
+    assert_eq!(blocked, extended);
+    let extended = server.call(&["trim-edge", "2", "end", "99999"]);
+    assert_eq!(extended["clips"][1]["source_out_ms"], 700);
+    assert_eq!(extended["clips"][1]["duration_ms"], 600);
+    let shortened = server.call(&["trim-edge", "2", "start", "500"]);
+    assert_eq!(shortened["clips"][1]["start_ms"], 500);
+    let restored = server.call(&["trim-edge", "2", "start", "0"]);
+    assert_eq!(restored["clips"][1]["start_ms"], 400);
+    assert_eq!(restored["clips"][1]["source_in_ms"], 100);
+    server.call(&["trim-edge", "1", "end", "400"]);
+    let transition = server.call(&["transition", "dissolve", "1", "2", "100"]);
+    let before = client.snapshot().unwrap();
+    assert!(
+        before
+            .project
+            .preview_trim_edge(1, ClipEdge::End, 200)
+            .is_err()
+    );
+    assert!(
+        !server
+            .run(&["trim-edge", "1", "end", "200"])
+            .status
+            .success()
+    );
+    assert_eq!(client.snapshot().unwrap().revision, before.revision);
+    assert_eq!(server.call(&["timeline"]), transition);
+}
+
+#[test]
+fn remove_clip_closes_only_ripple_gaps_and_restores_bound_transitions_on_undo() {
+    let fixture = TempDir::with_prefix_in("ave-remove-", "/tmp").unwrap();
+    let root = fixture.path();
+    let path = root.join("first.mov");
+    fs::write(&path, b"source stays unchanged").unwrap();
+    fs::write(root.join("edit.json"), json!({"version": 2,"next_clip_id":4, "clips":[
+        {"id":1,"path":path,"start_ms":0,"duration_ms":400,"source_in_ms":100,"source_out_ms":500,"media_duration_ms":900},
+        {"id":2,"path":root.join("second.mov"),"start_ms":400,"duration_ms":400,"source_in_ms":100,"source_out_ms":500,"media_duration_ms":900},
+        {"id":3,"path":root.join("third.mov"),"start_ms":800,"duration_ms":400,"source_in_ms":100,"source_out_ms":500,"media_duration_ms":900}
+    ]}).to_string()).unwrap();
+    let server = Server::start(root);
+    let client = server.client();
+    server.call(&["open", "edit.json"]);
+    server.call(&["transition", "dissolve", "1", "2", "100"]);
+    server.call(&["transition", "fade-out", "2", "100"]);
+    let before = server.call(&["transition", "fade-in", "3", "100"]);
+    let revision = client.snapshot().unwrap().revision;
+    let removed = client
+        .edit(TimelineEdit::RemoveClip { clip_id: 2 }, Some(&revision))
+        .unwrap();
+    assert_eq!(removed.project.clips[1].id, 3);
+    assert_eq!(removed.project.clips[1].start_ms, 400);
+    assert_eq!(removed.project.transitions.len(), 1);
+    assert_eq!(removed.project.transitions[0].start_ms, 400);
+    assert!(matches!(
+        client.edit(TimelineEdit::RemoveClip { clip_id: 1 }, Some(&revision)),
+        Err(ClientError::Server { code: -32005, .. })
+    ));
+    assert_eq!(server.call(&["undo"]), before);
+    server.call(&["move-clip", "3", "1", "1000"]);
+    let removed = server.call(&["remove-clip", "1"]);
+    assert_eq!(removed["clips"][0]["start_ms"], 400);
+    assert_eq!(removed["clips"][1]["start_ms"], 1000);
+    assert_eq!(fs::read(&path).unwrap(), b"source stays unchanged");
+    assert_eq!(removed["next_clip_id"], 4);
+}
+
+#[test]
+fn split_clip_partitions_source_ranges_and_preserves_transition_bindings() {
+    let fixture = TempDir::with_prefix_in("ave-split-", "/tmp").unwrap();
+    let root = fixture.path();
+    fs::write(root.join("edit.json"), json!({"version":2,"next_clip_id":4,"clips":[
+        {"id":1,"path":root.join("first.mov"),"start_ms":0,"duration_ms":400,"source_in_ms":100,"source_out_ms":500,"media_duration_ms":900},
+        {"id":2,"path":root.join("second.mov"),"start_ms":400,"duration_ms":400,"source_in_ms":100,"source_out_ms":500,"media_duration_ms":900},
+        {"id":3,"path":root.join("third.mov"),"start_ms":800,"duration_ms":400,"source_in_ms":100,"source_out_ms":500,"media_duration_ms":900}
+    ]}).to_string()).unwrap();
+    let server = Server::start(root);
+    let client = server.client();
+    server.call(&["open", "edit.json"]);
+    server.call(&["transition", "dissolve", "1", "2", "100"]);
+    let original = server.call(&["transition", "dissolve", "2", "3", "100"]);
+    let before = client.snapshot().unwrap();
+    for invalid in ["400", "800", "410"] {
+        assert!(!server.run(&["split-clip", "2", invalid]).status.success());
+    }
+    assert_eq!(client.snapshot().unwrap().revision, before.revision);
+    let split = client
+        .edit(
+            TimelineEdit::SplitClip {
+                clip_id: 2,
+                time_ms: 600,
+            },
+            Some(&before.revision),
+        )
+        .unwrap();
+    let left = &split.project.clips[1];
+    let right = &split.project.clips[2];
+    assert_eq!(
+        (
+            left.id,
+            left.start_ms,
+            left.duration_ms,
+            left.source_in_ms,
+            left.source_out_ms
+        ),
+        (2, 400, 200, 100, 300)
+    );
+    assert_eq!(
+        (
+            right.id,
+            right.start_ms,
+            right.duration_ms,
+            right.source_in_ms,
+            right.source_out_ms
+        ),
+        (4, 600, 200, 300, 500)
+    );
+    assert_eq!(left.path, right.path);
+    assert_eq!(split.project.clips[3], before.project.clips[2]);
+    assert_eq!(split.project.tracks, before.project.tracks);
+    assert_eq!(split.project.transitions[0], before.project.transitions[0]);
+    assert_eq!(
+        split.project.transitions[1].id,
+        before.project.transitions[1].id
+    );
+    assert_eq!(
+        split.project.transitions[1].start_ms,
+        before.project.transitions[1].start_ms
+    );
+    assert_eq!(
+        split.project.transitions[1].kind,
+        ave::transition::TransitionKind::CrossDissolve {
+            from_clip_id: 4,
+            to_clip_id: 3
+        }
+    );
+    assert!(matches!(
+        client.edit(
+            TimelineEdit::SplitClip {
+                clip_id: 2,
+                time_ms: 500
+            },
+            Some(&before.revision)
+        ),
+        Err(ClientError::Server { code: -32005, .. })
+    ));
+    let undone = server.call(&["undo"]);
+    assert_eq!(undone["clips"], original["clips"]);
+    assert_eq!(undone["transitions"], original["transitions"]);
+    assert_eq!(undone["next_clip_id"], 5);
+    let moved = server.call(&["move-clip", "1", "1", "0"]); // unchanged placement does not change ripple layout
+    assert_eq!(moved["tracks"][0]["layout"], "ripple");
+    server.call(&["transition", "remove", "1"]);
+    server.call(&["transition", "remove", "2"]);
+    server.call(&["move-clip", "3", "1", "1000"]);
+    let split = server.call(&["split-clip", "3", "1201"]);
+    assert_eq!(split["tracks"][0]["layout"], "positioned");
+    assert_eq!(split["clips"][3]["id"], 5);
+    assert_eq!(split["clips"][3]["start_ms"], 1201);
+}
+
+#[test]
+fn only_empty_nonprimary_tracks_can_be_removed_and_undone() {
+    let fixture = TempDir::with_prefix_in("ave-track-remove-", "/tmp").unwrap();
+    let root = fixture.path();
+    fs::write(root.join("edit.json"), json!({"version":1,"clips":[{"id":1,"path":root.join("media.mov"),"start_ms":0,"duration_ms":400}]}).to_string()).unwrap();
+    let server = Server::start(root);
+    let client = server.client();
+    server.call(&["open", "edit.json"]);
+    server.call(&["add-track", "audio"]);
+    let original = client.snapshot().unwrap();
+    assert!(!server.run(&["remove-track", "1"]).status.success());
+    server.call(&["move-clip", "1", "2", "100"]);
+    assert!(!server.run(&["remove-track", "2"]).status.success());
+    assert!(matches!(
+        client.edit(
+            TimelineEdit::RemoveTrack { track_id: 2 },
+            Some(&original.revision)
+        ),
+        Err(ClientError::Server { code: -32005, .. })
+    ));
+    let moved = server.call(&["move-clip", "1", "1", "500"]);
+    let removed = server.call(&["remove-track", "2"]);
+    assert_eq!(removed["tracks"].as_array().unwrap().len(), 1);
+    assert_eq!(removed["clips"], moved["clips"]);
+    assert_eq!(server.call(&["undo"]), moved);
+    assert_eq!(server.call(&["redo"]), removed);
+    assert_eq!(server.call(&["add-track", "video"])["tracks"][1]["id"], 3);
+}
+
+#[test]
+fn move_preview_matches_commit_and_rejects_overlap_without_edit() {
+    let fixture = TempDir::with_prefix_in("ave-move-preview-", "/tmp").unwrap();
+    let root = fixture.path();
+    fs::write(
+        root.join("edit.json"),
+        json!({"version":1,"clips":[
+            {"id":1,"path":root.join("first.mov"),"start_ms":0,"duration_ms":400},
+            {"id":2,"path":root.join("second.mov"),"start_ms":400,"duration_ms":400}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let server = Server::start(root);
+    let client = server.client();
+    server.call(&["open", "edit.json"]);
+    let before = client.snapshot().unwrap();
+    assert!(before.project.preview_move_clip(2, 1, 200).is_err());
+    assert_eq!(client.snapshot().unwrap().revision, before.revision);
+    let preview = before.project.preview_move_clip(2, 1, 601).unwrap();
+    let moved = client
+        .edit(
+            TimelineEdit::MoveClip {
+                clip_id: 2,
+                track_id: 1,
+                start_ms: 601,
+            },
+            Some(&before.revision),
+        )
+        .unwrap();
+    assert_eq!(preview, moved.project);
+    assert_eq!(moved.project.clips[0], before.project.clips[0]);
+    assert_eq!(
+        moved.project.clips[1].source_out_ms,
+        before.project.clips[1].source_out_ms
+    );
+    assert_eq!(
+        client
+            .edit(TimelineEdit::Undo, Some(&moved.revision))
+            .unwrap()
+            .project,
+        before.project
     );
 }

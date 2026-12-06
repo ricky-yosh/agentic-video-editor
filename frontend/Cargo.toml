@@ -6,7 +6,8 @@ publish = false
 
 [dependencies]
 ave = { path = ".." }
-rune = { git = "https://github.com/anomalyco/rune", rev = "f6aafa913ecefbacfd0c86498566ae776742441e", features = ["tooling"] }
+serde_json = "1"
+rune = { git = "https://github.com/anomalyco/rune", rev = "f6aafa913ecefbacfd0c86498566ae776742441e", features = ["tooling", "native-file-dialog"] }
 
 # Cargo does not inherit Rune's patches. Keep every patch at the same revision as `rune`.
 [patch.crates-io]

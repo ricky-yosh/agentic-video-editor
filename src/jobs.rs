@@ -55,6 +55,9 @@ pub struct JobInfo {
     pub kind: JobKind,
     /// The current job state.
     pub state: JobState,
+    /// Real encoded timeline progress (0–99 while rendering, 100 after publication).
+    #[serde(default)]
+    pub progress_percent: Option<u8>,
     /// The timeline revision used to start the job.
     pub revision: String,
     /// The dimensions and frame rate resolved when the job started.
@@ -195,6 +198,7 @@ impl JobManager {
             id,
             kind,
             state: JobState::Running,
+            progress_percent: None,
             revision,
             settings,
             output: None,
@@ -306,6 +310,7 @@ impl JobData {
 
     fn succeed(&mut self, output: PathBuf) {
         self.info.state = JobState::Succeeded;
+        self.info.progress_percent = Some(100);
         self.info.output = Some(output);
     }
 }
@@ -322,14 +327,28 @@ fn run_job(
         JobKind::Preview => RenderProfile::Preview,
         JobKind::Export => RenderProfile::Export,
     };
-    let result = render(project, profile, settings, stage.path(), &shared.cancelled)
-        .map_err(|error| error.to_string())
-        .and_then(|()| {
-            if shared.cancelled.load(Ordering::Relaxed) {
-                return Ok(());
-            }
-            check_rendered_file(stage.path(), kind)
-        });
+    let report = |percent: u8| {
+        if let Ok(mut data) = shared.lock()
+            && data.info.state == JobState::Running
+        {
+            data.info.progress_percent = Some(data.info.progress_percent.unwrap_or(0).max(percent));
+        }
+    };
+    let result = render(
+        project,
+        profile,
+        settings,
+        stage.path(),
+        &shared.cancelled,
+        &report,
+    )
+    .map_err(|error| error.to_string())
+    .and_then(|()| {
+        if shared.cancelled.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        check_rendered_file(stage.path(), kind)
+    });
     finish_job(destination, stage, shared, result);
 }
 
@@ -446,6 +465,7 @@ mod tests {
                             id: 1,
                             kind,
                             state: JobState::Running,
+                            progress_percent: None,
                             revision: "r1".to_owned(),
                             settings: RenderSettings::default(),
                             output: None,

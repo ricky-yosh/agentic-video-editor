@@ -1,14 +1,78 @@
 //! Track controls and the selected clip inspector.
 
-use ave::model::{Clip, Project, Track, TrackKind, TrackLayout};
+use ave::model::{Clip, ClipEdge, Project, Track, TrackKind, TrackLayout};
 use ave::rpc::TimelineEdit;
 use rune::tok::{Theme, type_};
-use rune::{Align, El, ScrollSpec, TextEdit, col, row, text, text_input};
+use rune::{Align, El, FileDialogOptions, ScrollSpec, TextEdit, Tx, col, row, text, text_input};
 
 use crate::{State, button, button_content, message};
 
-pub(super) fn toolbar(state: &State, palette: &Theme) -> El {
+impl State {
+    pub(super) fn import_media(&mut self, _tx: &mut Tx) {
+        self.open_import(self.importer.target());
+    }
+    fn import_media_to(&mut self, track_id: u64, _tx: &mut Tx) {
+        self.open_import(track_id);
+    }
+    fn relink_media(&mut self, clip_id: u64, tx: &mut Tx) {
+        if self.busy
+            || self.refresh_required
+            || self.media_dialog_open
+            || self.document_dialog_open
+            || self.export.choosing()
+        {
+            return;
+        }
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
+        let Some(clip) = snapshot
+            .project
+            .clips
+            .iter()
+            .find(|clip| clip.id == clip_id)
+        else {
+            return;
+        };
+        let revision = snapshot.revision.clone();
+        let directory = clip
+            .path
+            .parent()
+            .filter(|path| path.is_dir())
+            .map(std::path::Path::to_owned)
+            .or_else(|| {
+                snapshot
+                    .path
+                    .as_ref()
+                    .and_then(|path| path.parent())
+                    .map(std::path::Path::to_owned)
+            });
+        self.media_dialog_open = true;
+        tx.open_file(FileDialogOptions { title: format!("Relink media for clip {clip_id}"), directory, ..Default::default() },
+            move |state: &mut State, result, _| {
+                state.media_dialog_open = false;
+                match result {
+                    Ok(Some(path)) => {
+                        if state.snapshot.as_ref().is_none_or(|snapshot| snapshot.revision != revision) {
+                            state.notice = Some("The timeline changed while the picker was open. Choose media again.".into());
+                        } else if !path.is_absolute() {
+                            state.notice = Some("Choose media using an absolute file path.".into());
+                        } else {
+                            state.submit(TimelineEdit::RelinkClip { clip_id, path });
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => state.notice = Some(format!("File picker unavailable: {error}. Use the AVE CLI relink-clip command.")),
+                }
+            });
+    }
+}
+
+pub(super) fn toolbar(state: &State, palette: &Theme, width: f32) -> El {
     let disabled = state.busy || state.refresh_required;
+    let compact = width < 850.0;
+    let track_id = state.importer.target();
+    let import_label = "Add media…";
     row()
         .key("tracks-toolbar")
         .w_full()
@@ -19,35 +83,130 @@ pub(super) fn toolbar(state: &State, palette: &Theme) -> El {
         .justify_between()
         .gap(8.0)
         .child(
-            text("Timeline")
-                .role("heading")
-                .font(type_::SECTION)
-                .color(palette.text),
+            row()
+                .gap(4.0)
+                .items_center()
+                .child(
+                    text(if compact { "Zoom" } else { "Timeline" })
+                        .role("heading")
+                        .font(type_::SECTION)
+                        .color(palette.text),
+                )
+                .child(
+                    button(
+                        "zoom-out",
+                        "−",
+                        state.timeline_zoom == 0 || state.clip_drag.is_some(),
+                        palette,
+                    )
+                    .h(28.0)
+                    .px(8.0)
+                    .label("Zoom out timeline")
+                    .on_press_tx(move |state: &mut State, tx| {
+                        state.set_timeline_zoom(state.timeline_zoom.saturating_sub(1), width, tx)
+                    }),
+                )
+                .child(
+                    button(
+                        "zoom-fit",
+                        if state.timeline_zoom == 0 {
+                            "Fit".into()
+                        } else {
+                            format!("{}×", 1_u32 << state.timeline_zoom)
+                        }
+                        .as_str(),
+                        state.timeline_zoom == 0 || state.clip_drag.is_some(),
+                        palette,
+                    )
+                    .h(28.0)
+                    .px(8.0)
+                    .label("Fit timeline to window")
+                    .help("Reset zoom to fit the whole timeline")
+                    .on_press_tx(move |state: &mut State, tx| {
+                        state.set_timeline_zoom(0, width, tx)
+                    }),
+                )
+                .child(
+                    button(
+                        "zoom-in",
+                        "+",
+                        state.timeline_zoom >= crate::cut_timeline::MAX_ZOOM
+                            || state.clip_drag.is_some(),
+                        palette,
+                    )
+                    .h(28.0)
+                    .px(8.0)
+                    .label("Zoom in timeline")
+                    .help("Zoom around the playhead or selected clip")
+                    .on_press_tx(move |state: &mut State, tx| {
+                        state.set_timeline_zoom(state.timeline_zoom.saturating_add(1), width, tx)
+                    }),
+                ),
         )
         .child(
             row()
                 .gap(8.0)
                 .child(
-                    button("add-video-track", "+ Video track", disabled, palette)
-                        .h(28.0)
-                        .px(8.0)
-                        .label("Add video track")
-                        .on_press(|state: &mut State| {
-                            state.submit(TimelineEdit::AddTrack {
-                                kind: TrackKind::Video,
-                            })
-                        }),
+                    crate::importer::add_button(
+                        "import-media",
+                        import_label,
+                        disabled
+                            || state.media_dialog_open
+                            || state.document_dialog_open
+                            || state.export.choosing(),
+                        palette,
+                    )
+                    .h(28.0)
+                    .px(8.0)
+                    .help(format!(
+                        "Append a local file to track {}",
+                        state.importer.target()
+                    ))
+                    .on_press_tx(State::import_media),
                 )
                 .child(
-                    button("add-audio-track", "+ Audio track", disabled, palette)
-                        .h(28.0)
-                        .px(8.0)
-                        .label("Add audio track")
-                        .on_press(|state: &mut State| {
-                            state.submit(TimelineEdit::AddTrack {
-                                kind: TrackKind::Audio,
-                            })
-                        }),
+                    button(
+                        "toolbar-import-target",
+                        &format!("To {} ▾", crate::importer::track_name(state, track_id)),
+                        disabled,
+                        palette,
+                    )
+                    .h(28.0)
+                    .px(8.0)
+                    .label("Choose import destination")
+                    .on_press(move |s: &mut State| s.open_import(track_id)),
+                )
+                .child(
+                    button(
+                        "add-video-track",
+                        if compact { "+ Video" } else { "+ Video track" },
+                        disabled,
+                        palette,
+                    )
+                    .h(28.0)
+                    .px(8.0)
+                    .label("Add video track")
+                    .on_press(|state: &mut State| {
+                        state.submit(TimelineEdit::AddTrack {
+                            kind: TrackKind::Video,
+                        })
+                    }),
+                )
+                .child(
+                    button(
+                        "add-audio-track",
+                        if compact { "+ Audio" } else { "+ Audio track" },
+                        disabled,
+                        palette,
+                    )
+                    .h(28.0)
+                    .px(8.0)
+                    .label("Add audio track")
+                    .on_press(|state: &mut State| {
+                        state.submit(TimelineEdit::AddTrack {
+                            kind: TrackKind::Audio,
+                        })
+                    }),
                 ),
         )
 }
@@ -125,7 +284,10 @@ pub(super) fn clip_list(project: &Project, state: &State, palette: &Theme) -> El
                             .color(palette.text_secondary),
                         ),
                 )
-                .on_press(move |state: &mut State| state.select_from_timeline(id)),
+                .on_press_tx(move |state: &mut State, tx| {
+                    state.select_from_timeline(id);
+                    tx.scroll_into_view(format!("cut-clip-{id}"));
+                }),
         );
     }
     list
@@ -142,28 +304,55 @@ fn track_header(track: &Track, index: usize, count: usize, state: &State, palett
         TrackLayout::Positioned => "Positioned",
     };
     let disabled = state.busy || state.refresh_required;
-    row()
+    let populated = state.snapshot.as_ref().is_some_and(|snapshot| {
+        snapshot
+            .project
+            .clips
+            .iter()
+            .any(|clip| clip.track_id == track_id)
+    });
+    let remove_blocked = disabled || track_id == 1 || populated;
+
+    col()
         .key(format!("track-heading-{track_id}"))
         .w_full()
-        .h(46.0)
-        .items_center()
-        .justify_between()
-        .px(14.0)
-        .gap(8.0)
+        .h(80.0)
+        .padding(8.0)
+        .gap(6.0)
         .fill(palette.control_track)
         .border_sides([1.0, 0.0, 0.0, 0.0], palette.separator)
         .child(
-            col()
-                .gap(1.0)
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
                 .child(
-                    text(format!("{kind} {track_id}"))
-                        .font(type_::LABEL)
-                        .color(palette.text),
+                    col()
+                        .gap(1.0)
+                        .child(
+                            text(format!("{kind} {track_id}"))
+                                .font(type_::LABEL)
+                                .color(palette.text),
+                        )
+                        .child(
+                            text(layout)
+                                .font(type_::LABEL)
+                                .color(palette.text_secondary),
+                        ),
                 )
                 .child(
-                    text(layout)
-                        .font(type_::LABEL)
-                        .color(palette.text_secondary),
+                    button(
+                        format!("track-import-{track_id}"),
+                        "Add media…",
+                        disabled
+                            || state.media_dialog_open
+                            || state.document_dialog_open
+                            || state.export.choosing(),
+                        palette,
+                    )
+                    .h(28.0)
+                    .label(format!("Import to {kind} track {track_id}"))
+                    .on_press_tx(move |state: &mut State, tx| state.import_media_to(track_id, tx)),
                 ),
         )
         .child(
@@ -200,6 +389,27 @@ fn track_header(track: &Track, index: usize, count: usize, state: &State, palett
                             to_index: index.saturating_sub(1),
                         })
                     }),
+                )
+                .child(
+                    button(
+                        format!("track-remove-{track_id}"),
+                        "Remove",
+                        remove_blocked,
+                        palette,
+                    )
+                    .h(30.0)
+                    .px(8.0)
+                    .label(format!("Remove empty {kind} track {track_id}"))
+                    .help(if track_id == 1 {
+                        "The primary video track cannot be removed"
+                    } else if populated {
+                        "Move or remove clips before removing this track"
+                    } else {
+                        "Remove this empty track (undoable)"
+                    })
+                    .on_press(move |state: &mut State| {
+                        state.submit(TimelineEdit::RemoveTrack { track_id })
+                    }),
                 ),
         )
 }
@@ -211,12 +421,32 @@ pub(super) fn clip_controls(clip: &Clip, project: &Project, state: &State, palet
         .file_name()
         .unwrap_or(clip.path.as_os_str())
         .to_string_lossy();
+    let attached = project
+        .transitions
+        .iter()
+        .filter(|transition| match transition.kind {
+            ave::transition::TransitionKind::CrossDissolve {
+                from_clip_id,
+                to_clip_id,
+            } => from_clip_id == clip.id || to_clip_id == clip.id,
+            ave::transition::TransitionKind::FadeIn { clip_id }
+            | ave::transition::TransitionKind::FadeOut { clip_id } => clip_id == clip.id,
+        })
+        .count();
+    let remove_label = if attached == 0 {
+        "Remove clip".to_string()
+    } else {
+        format!(
+            "Remove clip + {attached} transition{}",
+            if attached == 1 { "" } else { "s" }
+        )
+    };
     let mut content = col()
         .key("clip-controls")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .gap(10.0)
+        .gap(7.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
@@ -231,15 +461,159 @@ pub(super) fn clip_controls(clip: &Clip, project: &Project, state: &State, palet
         )
         .child(
             text(format!(
-                "Clip {} · {} of {} media",
-                clip.id,
+                "{} · {} of {} media",
+                crate::importer::track_name(state, clip.track_id),
                 seconds(clip.duration_ms),
                 seconds(clip.media_duration_ms)
             ))
             .w_full()
             .font(type_::LABEL)
             .color(palette.text_secondary),
+        );
+    let mut audio_controls = col()
+        .w_full()
+        .gap(6.0)
+        .child(text("Audio").font(type_::SECTION).color(palette.text))
+        .child(
+            text(format!("Gain · {}%", clip.gain_percent))
+                .font(type_::LABEL)
+                .color(palette.text_secondary),
         )
+        .child(
+            row()
+                .gap(4.0)
+                .child(
+                    button(
+                        "gain-down",
+                        "−10%",
+                        disabled || clip.gain_percent == 0,
+                        palette,
+                    )
+                    .on_press({
+                        let clip_id = clip.id;
+                        let gain_percent = clip.gain_percent.saturating_sub(10);
+                        move |state: &mut State| {
+                            state.submit(TimelineEdit::SetClipAudio {
+                                clip_id,
+                                gain_percent: Some(gain_percent),
+                                muted: None,
+                            })
+                        }
+                    }),
+                )
+                .child(
+                    button(
+                        "gain-reset",
+                        "Reset",
+                        disabled || clip.gain_percent == 100,
+                        palette,
+                    )
+                    .help("Reset gain to 100%")
+                    .on_press({
+                        let clip_id = clip.id;
+                        move |state: &mut State| {
+                            state.submit(TimelineEdit::SetClipAudio {
+                                clip_id,
+                                gain_percent: Some(100),
+                                muted: None,
+                            })
+                        }
+                    }),
+                )
+                .child(
+                    button(
+                        "gain-up",
+                        "+10%",
+                        disabled || clip.gain_percent == 200,
+                        palette,
+                    )
+                    .on_press({
+                        let clip_id = clip.id;
+                        let gain_percent = (clip.gain_percent + 10).min(200);
+                        move |state: &mut State| {
+                            state.submit(TimelineEdit::SetClipAudio {
+                                clip_id,
+                                gain_percent: Some(gain_percent),
+                                muted: None,
+                            })
+                        }
+                    }),
+                ),
+        )
+        .child(
+            button(
+                "clip-mute",
+                if clip.muted {
+                    "Unmute clip"
+                } else {
+                    "Mute clip"
+                },
+                disabled,
+                palette,
+            )
+            .checked(clip.muted)
+            .h(30.0)
+            .on_press({
+                let clip_id = clip.id;
+                let muted = !clip.muted;
+                move |state: &mut State| {
+                    state.submit(TimelineEdit::SetClipAudio {
+                        clip_id,
+                        gain_percent: None,
+                        muted: Some(muted),
+                    })
+                }
+            }),
+        );
+    if project
+        .tracks
+        .iter()
+        .any(|track| track.id == clip.track_id && track.kind == TrackKind::Audio)
+    {
+        use ave::transition::TransitionKind;
+        let clip_id = clip.id;
+        for (label, kind) in [
+            ("Fade in", TransitionKind::FadeIn { clip_id }),
+            ("Fade out", TransitionKind::FadeOut { clip_id }),
+        ] {
+            let existing = project.transitions.iter().find(|t| t.kind == kind);
+            let duration_ms = (clip.duration_ms / 4).clamp(1, 250);
+            audio_controls = audio_controls.child(if let Some(t) = existing {
+                let id = t.id;
+                button(
+                    format!("audio-fade-{label}"),
+                    &format!("{label}: {} ms · edit", t.duration_ms),
+                    disabled,
+                    palette,
+                )
+                .h(30.0)
+                .on_press(move |state: &mut State| {
+                    state.select_transition(id);
+                    state.show_panel(crate::EditorPanel::Transitions);
+                })
+            } else {
+                button(
+                    format!("audio-fade-{label}"),
+                    &format!("Add {label} ({duration_ms} ms)"),
+                    disabled,
+                    palette,
+                )
+                .h(30.0)
+                .on_press(move |state: &mut State| {
+                    state.submit(TimelineEdit::AddTransition { kind, duration_ms })
+                })
+            });
+        }
+    }
+    let audio_track = project
+        .tracks
+        .iter()
+        .any(|track| track.id == clip.track_id && track.kind == TrackKind::Audio);
+    let mut audio_controls = Some(audio_controls);
+    if audio_track {
+        content = content.child(audio_controls.take().unwrap());
+    }
+    content = content
         .child(text("Source trim").font(type_::SECTION).color(palette.text))
         .child(
             row()
@@ -268,6 +642,62 @@ pub(super) fn clip_controls(clip: &Clip, project: &Project, state: &State, palet
                 .on_press(State::apply_trim),
         )
         .child(
+            text("Playhead edits · no ripple")
+                .font(type_::SECTION)
+                .color(palette.text),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(4.0)
+                .child(
+                    button(
+                        "split-clip",
+                        "Split",
+                        disabled || state.split_time().is_none(),
+                        palette,
+                    )
+                    .grow(1.0)
+                    .px(6.0)
+                    .h(30.0)
+                    .label("Split at playhead")
+                    .help("Place the playhead inside the clip to split (S).")
+                    .on_press(State::split_at_playhead),
+                )
+                .child(
+                    button(
+                        "trim-start-playhead",
+                        "Set start",
+                        disabled
+                            || state.playhead_ms() == clip.start_ms
+                            || state.playhead_ms() >= clip.start_ms + clip.duration_ms,
+                        palette,
+                    )
+                    .grow(1.0)
+                    .px(6.0)
+                    .h(30.0)
+                    .label("Trim clip start to playhead")
+                    .help("Move start edge to playhead, no ripple.")
+                    .on_press(|s: &mut State| s.trim_edge_at_playhead(ClipEdge::Start)),
+                )
+                .child(
+                    button(
+                        "trim-end-playhead",
+                        "Set end",
+                        disabled
+                            || state.playhead_ms() <= clip.start_ms
+                            || state.playhead_ms() == clip.start_ms + clip.duration_ms,
+                        palette,
+                    )
+                    .grow(1.0)
+                    .px(6.0)
+                    .h(30.0)
+                    .label("Trim clip end to playhead")
+                    .help("Move end edge to playhead, no ripple.")
+                    .on_press(|s: &mut State| s.trim_edge_at_playhead(ClipEdge::End)),
+                ),
+        )
+        .child(
             text("Timeline placement")
                 .font(type_::SECTION)
                 .color(palette.text),
@@ -276,23 +706,52 @@ pub(super) fn clip_controls(clip: &Clip, project: &Project, state: &State, palet
             row()
                 .w_full()
                 .gap(8.0)
-                .child(number_field(
-                    "target-track",
-                    "Track ID",
-                    &state.target_track,
-                    |state| &mut state.target_track,
-                    disabled,
-                    palette,
-                ))
+                .child(placement_track_field(state, project, disabled, palette))
                 .child(number_field(
                     "timeline-start",
                     "Start (ms)",
                     &state.timeline_start,
-                    |state| &mut state.timeline_start,
+                    |s| &mut s.timeline_start,
                     disabled,
                     palette,
                 )),
         )
+        .child(if state.placement_choosing {
+            let mut choices = col()
+                .key("placement-track-options")
+                .w_full()
+                .gap(4.0)
+                .max_h(120.0)
+                .scroll(ScrollSpec::default());
+            for track in &project.tracks {
+                let id = track.id;
+                choices = choices.child(
+                    button(
+                        format!("placement-track-{id}"),
+                        &crate::importer::track_name(state, id),
+                        disabled,
+                        palette,
+                    )
+                    .w_full()
+                    .h(28.0)
+                    .checked(state.target_track.text.trim().parse::<u64>() == Ok(id))
+                    .on_press(move |s: &mut State| {
+                        s.target_track = TextEdit::new(id.to_string());
+                        s.placement_choosing = false;
+                    }),
+                );
+            }
+            col().w_full().gap(5.0).child(choices).child(number_field(
+                "target-track",
+                "Advanced track ID",
+                &state.target_track,
+                |s| &mut s.target_track,
+                disabled,
+                palette,
+            ))
+        } else {
+            rune::el()
+        })
         .child(
             button("apply-placement", "Move clip", disabled, palette)
                 .w_full()
@@ -305,7 +764,49 @@ pub(super) fn clip_controls(clip: &Clip, project: &Project, state: &State, palet
     {
         content = content.child(ripple_controls(clip, project, disabled, palette));
     }
+    if let Some(audio_controls) = audio_controls {
+        content = content.child(audio_controls);
+    }
+    content = content.child(text("Media").font(type_::SECTION).color(palette.text))
+        .child(message("selected-clip-source", &clip.path.display().to_string(), palette))
+        .child(button("relink-media", "Relink media…", disabled || state.media_dialog_open || state.document_dialog_open || state.export.choosing(), palette)
+            .w_full().help("Choose a replacement local file. The timeline placement and trim remain unchanged.")
+            .on_press_tx({ let id = clip.id; move |state: &mut State, tx| state.relink_media(id, tx) }))
+        .child(button("remove-clip", &remove_label, disabled, palette)
+            .w_full().help("Remove this clip and its attached transitions. Source media stays on disk. Undo restores the clip.")
+            .on_press({ let clip_id = clip.id; move |state: &mut State| state.submit(TimelineEdit::RemoveClip { clip_id }) }))
+;
     content
+}
+
+fn placement_track_field(state: &State, project: &Project, disabled: bool, palette: &Theme) -> El {
+    let label = state
+        .target_track
+        .text
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|id| project.tracks.iter().any(|t| t.id == *id))
+        .map(|id| crate::importer::track_name(state, id))
+        .unwrap_or_else(|| "Choose track".into());
+    col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(4.0)
+        .child(
+            text("Target track")
+                .font(type_::LABEL)
+                .color(palette.text_secondary),
+        )
+        .child(
+            button("placement-target", &format!("{label} ▾"), disabled, palette)
+                .h(36.0)
+                .w_full()
+                .px(5.0)
+                .expanded(state.placement_choosing)
+                .label(format!("Target track: {label}"))
+                .on_press(|s: &mut State| s.placement_choosing = !s.placement_choosing),
+        )
 }
 
 fn ripple_controls(clip: &Clip, project: &Project, disabled: bool, palette: &Theme) -> El {
@@ -378,4 +879,59 @@ fn seconds(milliseconds: u64) -> String {
     let whole = milliseconds / 1000;
     let fraction = milliseconds % 1000;
     format!("{whole}.{fraction:03} s")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ave::model::Editor;
+    use ave::rpc::TimelineSnapshot;
+    use rune::{Cx, Env, Runtime};
+
+    #[test]
+    fn empty_audio_track_can_open_its_own_import_staging() {
+        let root = std::env::temp_dir().join(format!(
+            "ave-import-ui-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("project.ave.json");
+        let mut editor = Editor::default();
+        editor.create(&path).unwrap();
+        let project = editor.add_track(TrackKind::Audio).unwrap();
+        let mut state = State::new();
+        state.snapshot = Some(TimelineSnapshot {
+            project,
+            path: Some(path),
+            document_id: Some("test-document".into()),
+            revision: "test-1".into(),
+            can_undo: false,
+            can_redo: false,
+        });
+        fn view(state: &State, _: &mut Cx<State>) -> El {
+            track_order(
+                &state.snapshot.as_ref().unwrap().project,
+                state,
+                &rune::tok::theme(true),
+            )
+        }
+        let mut rt = Runtime::new(state, view, (284.0, 400.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let (x, y) = rt.find("track-import-2").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.016);
+        assert!(rt.state.importer.open);
+        assert_eq!(rt.state.importer.target(), 2);
+        assert!(rt.file_dialog().is_none());
+        assert!(!rt.state.busy);
+        assert!(!rt.state.media_dialog_open);
+        drop(rt);
+        drop(editor);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
