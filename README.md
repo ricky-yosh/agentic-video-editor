@@ -32,6 +32,7 @@ the inspector’s **Clips** tab to select clips by name and start time.
 The **Undo** and **Redo** buttons reverse and reapply changes from either client.
 When a timeline/control has focus, Cmd/Ctrl+Z undoes and Cmd/Ctrl+Shift+Z
 redoes. Focus a clip to use Delete/Backspace to remove it or S to split;
+Left and Right step one output frame with a clip, ruler, or viewer focused.
 Space toggles rendered preview playback while the timeline or playable viewer has focus. Text editing and file dialogs retain their own keyboard behavior. Rune picks up
 CLI edits automatically, keeping selection and playhead within the same document. Use **Refresh** to request an immediate update.
 

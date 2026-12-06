@@ -286,27 +286,39 @@ impl State {
     }
 
     fn timeline_playback_shortcut(&mut self, key: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
-        if key.mods.cmd
-            || key.mods.ctrl
-            || key.mods.alt
-            || key.mods.logo
-            || key.mods.shift
-            || !matches!(&key.key, rune::Key::Text(text) if text == " ")
-        {
+        if key.mods.cmd || key.mods.ctrl || key.mods.alt || key.mods.logo || key.mods.shift {
             return false;
         }
-        if !tx.key_repeat()
-            && !self.busy
+        let available = !self.busy
             && !self.refresh_required
+            && !self.importer.open
             && !self.document_dialog_open
             && !self.media_dialog_open
-            && !self.export.choosing()
-        {
-            if self.preview.can_playback() {
-                self.preview.toggle_playback();
-            } else {
-                self.notice = Some("Render a preview before playing.".into());
+            && !self.export.choosing();
+        match &key.key {
+            rune::Key::Left | rune::Key::Right => {
+                // Leave arrows to sliders, text fields and other native controls.
+                let frame_focus = tx.focused().is_some_and(|key| {
+                    key == "preview-stage" || key == "cut-ruler" || key.starts_with("cut-clip-")
+                });
+                if !frame_focus {
+                    return false;
+                }
+                if available {
+                    self.step_playhead(if key.key == rune::Key::Left { -1 } else { 1 });
+                    tx.scroll_into_view_in("cut-horizontal-scroll", "cut-playhead");
+                }
             }
+            rune::Key::Text(text) if text == " " => {
+                if available && !tx.key_repeat() {
+                    if self.preview.can_playback() {
+                        self.preview.toggle_playback();
+                    } else {
+                        self.notice = Some("Render a preview before playing.".into());
+                    }
+                }
+            }
+            _ => return false,
         }
         true
     }
