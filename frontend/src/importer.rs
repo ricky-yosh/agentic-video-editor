@@ -578,7 +578,8 @@ fn primary(key: &str, label: &str, disabled: bool, p: &Theme) -> El {
             .h(32.0)
             .radius(6.0)
             .fill(accent)
-            .hover_fill(accent.mix(Color::WHITE, 0.13))
+            .hover_fill(accent.mix(p.text, 0.08))
+            .press_fill(accent.mix(p.text, 0.14))
             .label(label)
             .child(
                 text(label)
@@ -652,23 +653,13 @@ pub(super) fn overlay(state: &State, width: f32, height: f32, p: &Theme) -> El {
     let tabs = row()
         .gap(5.0)
         .child(
-            button("staged-files", "Staged files", blocked, p)
-                .h(28.0)
+            crate::section_button("staged-files", "Staged files", !imp.sources, blocked, p)
                 .checked(!imp.sources)
-                .border_sides(
-                    [0.0, 0.0, if !imp.sources { 2.0 } else { 0.0 }, 0.0],
-                    crate::appearance::accent(p),
-                )
                 .on_press(|s: &mut State| s.importer.sources = false),
         )
         .child(
-            button("used-sources", "Used sources", blocked, p)
-                .h(28.0)
+            crate::section_button("used-sources", "Used sources", imp.sources, blocked, p)
                 .checked(imp.sources)
-                .border_sides(
-                    [0.0, 0.0, if imp.sources { 2.0 } else { 0.0 }, 0.0],
-                    crate::appearance::accent(p),
-                )
                 .on_press(|s: &mut State| s.importer.sources = true),
         );
     let mut main = col()
@@ -762,29 +753,19 @@ pub(super) fn overlay(state: &State, width: f32, height: f32, p: &Theme) -> El {
                     .h(32.0)
                     .on_press_tx(|s: &mut State, tx| s.browse_import(true, tx)),
             );
-        let mut zone = if empty || spacious {
-            col()
-                .h(if spacious {
-                    184.0
-                } else {
-                    (height - 365.0).clamp(105.0, 250.0)
-                })
+        let mut zone = if empty {
+            let mut empty_zone = col()
+                .h((height - 365.0).clamp(100.0, 152.0))
                 .center()
-                .gap(9.0)
-                .child(
-                    rune::icon(
-                        &FOLDER_ICON,
-                        if spacious {
-                            36.0
-                        } else if height < 560.0 {
-                            0.0
-                        } else {
-                            25.0
-                        },
-                    )
-                    .color(p.text_secondary)
-                    .a11y_hidden(),
-                )
+                .gap(9.0);
+            if height >= 560.0 {
+                empty_zone = empty_zone.child(
+                    rune::icon(&FOLDER_ICON, 25.0)
+                        .color(p.text_secondary)
+                        .a11y_hidden(),
+                );
+            }
+            empty_zone
                 .child(
                     text(heading)
                         .key("drop-heading")
@@ -792,12 +773,6 @@ pub(super) fn overlay(state: &State, width: f32, height: f32, p: &Theme) -> El {
                         .color(p.text),
                 )
                 .child(browse)
-                .child(
-                    text("Choose local files or a folder · review before adding")
-                        .key("drop-hint")
-                        .font(type_::LABEL)
-                        .color(p.text_secondary),
-                )
         } else {
             row()
                 .h(48.0)
@@ -994,22 +969,31 @@ pub(super) fn overlay(state: &State, width: f32, height: f32, p: &Theme) -> El {
         "Adding clips…".into()
     } else if imp.checking {
         "Checking local media…".into()
-    } else if imp.rows.is_empty() {
-        "No timeline change yet.".into()
     } else {
-        format!("{ready} ready · {skipped} skipped · {failed} need attention")
+        [
+            (ready, "ready"),
+            (skipped, "skipped"),
+            (failed, "need attention"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, label)| format!("{count} {label}"))
+        .collect::<Vec<_>>()
+        .join(" · ")
     };
     let mut foot = col()
         .w_full()
         .gap(6.0)
         .pt(8.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], p.separator)
-        .child(
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.separator);
+    if !summary.is_empty() {
+        foot = foot.child(
             text(summary)
                 .role("status")
                 .font(type_::LABEL)
                 .color(p.text_secondary),
         );
+    }
     if let Some(note) = &imp.note {
         foot = foot.child(message("import-note", note, p));
     }
@@ -1130,11 +1114,11 @@ pub(super) fn overlay(state: &State, width: f32, height: f32, p: &Theme) -> El {
         .role("dialog")
         .label("Add media")
         .modal(false, State::cancel_import)
-        .w((width - 28.0).min(if width >= 1400.0 { 880.0 } else { 800.0 }))
-        .h((height - 28.0).min(if height >= 900.0 { 800.0 } else { 700.0 }))
-        .padding(if width >= 1400.0 { 26.0 } else { 18.0 })
+        .w((width - 28.0).min(740.0))
+        .h((height - 28.0).min(580.0))
+        .padding(20.0)
         .gap(9.0)
-        .radius(16.0)
+        .radius(10.0)
         .fill(crate::appearance::sheet(p))
         .border(1.0, p.card_border)
         .child(

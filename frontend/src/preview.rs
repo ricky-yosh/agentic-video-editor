@@ -411,8 +411,13 @@ pub(super) fn view_sized(
     }
     if !compact || !rendering {
         let label = if compact { "Render" } else { "Render preview" };
-        header = header.child(
+        let render = if render_disabled || matches!(preview.status, Status::Ready { .. }) {
             button("render-preview", label, render_disabled, palette)
+        } else {
+            crate::importer::add_button("render-preview", label, false, palette)
+        };
+        header = header.child(
+            render
                 .label("Render preview")
                 .h(28.0)
                 .press_scale(0.97)
@@ -531,7 +536,6 @@ pub(super) fn view_sized(
         &preview.status,
         Status::Ready { playback, .. } if !matches!(playback, PlayerState::Failed(_))
     );
-    let stage_render = !render_disabled && !matches!(preview.status, Status::Ready { .. });
     let stage_import = state.snapshot.is_some()
         && !state.has_renderable_timeline()
         && !state.busy
@@ -539,7 +543,6 @@ pub(super) fn view_sized(
         && !state.media_dialog_open
         && !state.document_dialog_open
         && !state.export.choosing();
-    // Leave a focused render button's normal Space activation intact.
     if stage_import {
         let track_id = state.importer.target();
         stage = stage
@@ -547,8 +550,7 @@ pub(super) fn view_sized(
                 s.importer.hover_track = if over { Some(track_id) } else { None }
             })
             .on_drop_files(move |s: &mut State, paths, _| s.stage_drop(track_id, paths));
-    }
-    if !stage_render && !stage_import {
+    } else {
         stage = stage
             .focusable(true)
             .on_key(State::timeline_playback_shortcut);
@@ -634,17 +636,7 @@ pub(super) fn view_sized(
         {
             card = card.child(text(f).font(type_::LABEL).color(palette.text_secondary));
         }
-        if stage_render {
-            card = card.child(
-                crate::importer::add_button(
-                    "render-preview-stage",
-                    "Render preview",
-                    false,
-                    palette,
-                )
-                .on_press(State::render_preview),
-            );
-        } else if stage_import {
+        if stage_import {
             card = card.child(
                 crate::importer::add_button("import-preview-stage", "Add media…", false, palette)
                     .on_press_tx(State::import_media),
@@ -724,32 +716,22 @@ pub(super) fn view_sized(
                                 .color(Color::WHITE)
                                 .font(type_::LABEL),
                         )
-                        .child(if stage_render {
-                            crate::importer::add_button(
-                                "render-preview-stage",
-                                "Render preview",
-                                false,
-                                palette,
-                            )
-                            .on_press(State::render_preview)
+                        .child(if let Some(path) = &output {
+                            text(path.display().to_string())
+                                .selectable(true)
+                                .key("preview-output")
+                                .w(150.0)
+                                .truncate()
+                                .color(Color::WHITE)
+                                .font(type_::LABEL)
+                                .help(format!("{} · {}", status, path.display()))
+                                .label(format!(
+                                    "Rendered preview file: {}. {}",
+                                    path.display(),
+                                    status
+                                ))
                         } else {
-                            if let Some(path) = &output {
-                                text(path.display().to_string())
-                                    .selectable(true)
-                                    .key("preview-output")
-                                    .w(150.0)
-                                    .truncate()
-                                    .color(Color::WHITE)
-                                    .font(type_::LABEL)
-                                    .help(format!("{} · {}", status, path.display()))
-                                    .label(format!(
-                                        "Rendered preview file: {}. {}",
-                                        path.display(),
-                                        status
-                                    ))
-                            } else {
-                                el().key("preview-status").label(status)
-                            }
+                            el().key("preview-status").label(status)
                         }),
                 );
         } else {

@@ -5,8 +5,8 @@ use rune::tok::{self, Theme, type_};
 use rune::{Cx, El, ScrollSpec, col, el, row, text};
 
 use crate::{
-    EditorPanel, State, button, cut_timeline, documents, export, message, preview, settings,
-    titles, tracks, transitions,
+    EditorPanel, State, button, cut_timeline, documents, export, message, preview, section_button,
+    settings, titles, tracks, transitions,
 };
 
 const WIDE_WORKSPACE: f32 = 850.0;
@@ -207,19 +207,9 @@ fn header(
 ) -> El {
     let disabled = state.busy || state.refresh_required || state.snapshot.is_none();
     let nav = |key, name, panel| {
-        let active = inspector_open && state.panel == panel;
-        let control = button(key, name, false, palette)
+        let active = inspector_open && state.panel.section() == panel;
+        section_button(key, name, active, false, palette)
             .h(30.0)
-            .px(9.0)
-            .fill(palette.card);
-        let control = if active {
-            control
-                .fill(crate::appearance::selected(palette))
-                .border_sides([0.0, 0.0, 2.0, 0.0], crate::appearance::accent(palette))
-        } else {
-            control
-        };
-        control
             .expanded(active)
             .on_press(move |state: &mut State| state.toggle_panel(panel, inspector_open))
     };
@@ -243,38 +233,17 @@ fn header(
         .border_sides([0.0, 0.0, 1.0, 0.0], palette.separator);
     #[cfg(target_os = "macos")]
     let header = header.window_drag();
-    let identity = row()
-        .gap(10.0)
-        .items_center()
-        .child(
-            text(if compact { "" } else { "AVE" })
-                .font(type_::SECTION)
-                .color(palette.text_secondary),
-        )
-        .child(
-            text(project_name.clone())
-                .key("workspace-project-name")
-                .label(project_name.clone())
-                .help(project_name)
-                .max_w(if compact { 72.0 } else { 145.0 })
-                .truncate()
-                .role("heading")
-                .font(type_::TITLE)
-                .color(palette.text),
-        )
-        .child(if compact {
-            el()
-        } else {
-            text(if state.busy {
-                "Updating…"
-            } else if state.refresh_required {
-                "Refresh required"
-            } else {
-                "Saved"
-            })
-            .font(type_::LABEL)
-            .color(palette.text_secondary)
-        });
+    let identity = row().items_center().child(
+        text(project_name.clone())
+            .key("workspace-project-name")
+            .label(project_name.clone())
+            .help(project_name)
+            .max_w(if compact { 72.0 } else { 220.0 })
+            .truncate()
+            .role("heading")
+            .font(type_::TITLE)
+            .color(palette.text),
+    );
     let navigation = row()
         .key("editor-navigation")
         .gap(5.0)
@@ -408,18 +377,10 @@ fn inspector(state: &State, width: f32, palette: &Theme) -> El {
             ("inspect-tracks", "Tracks", EditorPanel::Tracks),
             ("inspect-activity", "Activity", EditorPanel::Activity),
         ] {
-            let tab = button(key, label, false, palette)
-                .h(28.0)
-                .px(8.0)
-                .fill(palette.card);
-            let tab = if state.panel == panel {
-                tab.fill(crate::appearance::selected(palette))
-                    .border_sides([0.0, 0.0, 2.0, 0.0], crate::appearance::accent(palette))
-            } else {
-                tab
-            };
+            let active = state.panel == panel;
             header = header.child(
-                tab.checked(state.panel == panel)
+                section_button(key, label, active, false, palette)
+                    .checked(active)
                     .on_press(move |state: &mut State| state.show_panel(panel)),
             );
         }
@@ -534,10 +495,12 @@ fn footer(state: &State, palette: &Theme) -> El {
         .as_ref()
         .map(|snapshot| {
             let project = &snapshot.project;
+            let clips = project.clips.len();
+            let tracks = project.tracks.len();
             format!(
-                "{} clips   ·   {} tracks   ·   {} × {}   ·   {} fps",
-                project.clips.len(),
-                project.tracks.len(),
+                "{clips} clip{} · {tracks} track{} · {} × {} · {} fps",
+                if clips == 1 { "" } else { "s" },
+                if tracks == 1 { "" } else { "s" },
                 project.settings.width,
                 project.settings.height,
                 project.settings.fps
@@ -575,7 +538,7 @@ fn footer(state: &State, palette: &Theme) -> El {
             } else {
                 details
             })
-            .font(type_::MONO_CAPTION.mono())
+            .font(type_::LABEL)
             .color(palette.text_secondary),
         )
         .child(
@@ -627,6 +590,19 @@ pub(super) fn edit_summary(edit: &TimelineEdit) -> String {
 mod tests {
     use super::*;
     use rune::{Env, Runtime};
+
+    #[test]
+    fn inspector_toggle_restores_the_open_subpanel() {
+        let mut state = State::new();
+        state.show_panel(EditorPanel::Tracks);
+
+        state.toggle_panel(EditorPanel::Clip, true);
+        assert_eq!(state.inspector_open, Some(false));
+
+        state.toggle_panel(EditorPanel::Clip, false);
+        assert_eq!(state.inspector_open, Some(true));
+        assert!(state.panel == EditorPanel::Tracks);
+    }
 
     #[test]
     fn compact_long_project_header_keeps_critical_controls_in_window() {

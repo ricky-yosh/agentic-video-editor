@@ -47,6 +47,15 @@ enum EditorPanel {
     Settings,
 }
 
+impl EditorPanel {
+    fn section(self) -> Self {
+        match self {
+            Self::Clips | Self::Tracks | Self::Activity => Self::Clip,
+            panel => panel,
+        }
+    }
+}
+
 struct State {
     client: Client,
     document_path: TextEdit,
@@ -778,8 +787,12 @@ impl State {
     }
 
     fn toggle_panel(&mut self, panel: EditorPanel, inspector_open: bool) {
-        if self.panel == panel && inspector_open {
-            self.inspector_open = Some(false);
+        if self.panel.section() == panel {
+            if inspector_open {
+                self.inspector_open = Some(false);
+            } else {
+                self.show_panel(self.panel);
+            }
         } else {
             self.show_panel(panel);
         }
@@ -927,6 +940,31 @@ fn button_content(key: impl Into<String>, disabled: bool, palette: &Theme) -> El
         .press_fill(face.mix(palette.text, 0.14))
         .motion(Spring::SNAPPY)
         .focus_ring(2.0, 2.0, appearance::accent(palette))
+}
+
+fn section_button(key: &str, caption: &str, active: bool, disabled: bool, palette: &Theme) -> El {
+    let face = if active {
+        palette.control_off
+    } else {
+        rune::Color::TRANSPARENT
+    };
+    let color = if active && !disabled {
+        palette.text
+    } else {
+        palette.text_secondary
+    };
+    button_content(key, disabled, palette)
+        .h(28.0)
+        .px(9.0)
+        .radius(4.0)
+        .fill(face)
+        .hover_fill(if active {
+            palette.control_off.mix(palette.text, 0.08)
+        } else {
+            palette.control_track
+        })
+        .press_fill(palette.control_off.mix(palette.text, 0.14))
+        .child(text(caption).font(type_::LABEL).color(color))
 }
 
 fn message(key: &str, message: &str, palette: &Theme) -> El {
