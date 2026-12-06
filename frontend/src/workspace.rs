@@ -441,7 +441,13 @@ fn inspector(state: &State, width: f32, palette: &Theme) -> El {
         )
         .child(
             if matches!(state.panel, EditorPanel::Titles)
-                || (state.panel == EditorPanel::Clip && state.selected_clip().is_some())
+                || (state.panel == EditorPanel::Clip
+                    && state.selected_clip().is_some_and(|clip| {
+                        state.snapshot.as_ref().is_some_and(|snapshot| {
+                            tracks::effective_clip_inspector_mode(clip, &snapshot.project, state)
+                                == tracks::ClipInspectorMode::Timing
+                        })
+                    }))
             {
                 text("Scroll for more controls ↓")
                     .w_full()
