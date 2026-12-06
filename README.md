@@ -333,6 +333,17 @@ at startup, use the existing two-argument packaging form:
 The optional startup project is used in place, never copied or moved.
 Use the packaged app's own path in the CLI command if it is outside Applications.
 
+### Try a pull request build
+
+The **PR checks and builds** workflow runs the backend and Rune tests on macOS
+arm64. When the checks pass, the preview archive is available in the workflow
+run's **Artifacts** section. Same-repository PRs also get a comment with the
+download link.
+
+Extract `ave-macos-arm64.zip` and open the included `AVE.app`. It is an
+ad-hoc-signed test build. Install FFmpeg with `libx264` and `ffprobe` on
+the test Mac.
+
 ## Local API
 
 Send one JSON-RPC 2.0 request or batch followed by a newline per connection.

@@ -1,0 +1,109 @@
+name: PR checks and builds
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ave-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: macOS arm64
+    runs-on: macos-26
+    timeout-minutes: 45
+    outputs:
+      artifact_url: ${{ steps.preview.outputs.artifact-url }}
+    env:
+      ARCHIVE: ave-macos-arm64.zip
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust and media dependencies
+        shell: bash
+        run: |
+          printf 'CARGO_TARGET_DIR=%s/ave-target\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          rustup update stable --no-self-update
+          brew list --versions ffmpeg || brew install ffmpeg
+          ffprobe -version
+          ffmpeg -hide_banner -encoders | grep -w libx264
+      - name: Test backend
+        run: cargo test --locked
+      - name: Test Rune frontend
+        run: cargo test --locked --manifest-path frontend/Cargo.toml
+      - name: Package and check the preview
+        shell: bash
+        run: |
+          mkdir -p dist
+          packaging/macos/package.sh dist/AVE.app
+          codesign --verify --strict --deep dist/AVE.app
+          dist/AVE.app/Contents/MacOS/ave-backend --version
+          dist/AVE.app/Contents/MacOS/launch-ave --help
+          ditto -c -k --keepParent dist/AVE.app "dist/$ARCHIVE"
+      - name: Upload preview
+        id: preview
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.ARCHIVE }}
+          path: dist/${{ env.ARCHIVE }}
+          archive: false
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 14
+      - name: Link the download in the job summary
+        env:
+          ARTIFACT_URL: ${{ steps.preview.outputs.artifact-url }}
+        run: printf '[Download %s](%s)\n' "$ARCHIVE" "$ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"
+
+  comment:
+    name: Update PR build comment
+    needs: build
+    if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/github-script@v9
+        env:
+          ARTIFACT_URL: ${{ needs.build.outputs.artifact_url }}
+          BUILD_RESULT: ${{ needs.build.result }}
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const issue = { ...context.repo, issue_number: pr.number };
+            const latest = await github.rest.pulls.get({ ...context.repo, pull_number: pr.number });
+            if (latest.data.state !== 'open' || latest.data.head.sha !== pr.head.sha) return;
+
+            const marker = '<!-- ave-pr-builds -->';
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const status = process.env.BUILD_RESULT === 'success'
+              ? 'macOS tests and packaging passed.'
+              : 'The macOS check failed. See the workflow for details.';
+            const download = process.env.ARTIFACT_URL
+              ? `[Download AVE for macOS (Apple Silicon)](${process.env.ARTIFACT_URL}) · Sign in to download. Artifacts are retained for up to 14 days.`
+              : 'The macOS preview is unavailable.';
+            const body = [
+              marker,
+              `### AVE macOS preview for \`${pr.head.sha.slice(0, 7)}\``,
+              '',
+              status,
+              '',
+              download,
+              '',
+              `[Workflow run](${runUrl})`,
+            ].join('\n');
+
+            const comments = await github.paginate(github.rest.issues.listComments, issue);
+            const previous = comments.find(comment =>
+              comment.user?.login === 'github-actions[bot]' && comment.body?.startsWith(marker)
+            );
+            if (previous) {
+              await github.rest.issues.updateComment({ ...context.repo, comment_id: previous.id, body });
+            } else {
+              await github.rest.issues.createComment({ ...issue, body });
+            }
