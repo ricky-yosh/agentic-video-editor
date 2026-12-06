@@ -598,9 +598,11 @@ impl State {
                 if revision_changed && !project_changed {
                     if let Some(activity) = activity.clone() {
                         self.activity.push_front(activity);
-                    } else if refreshed {
-                        self.activity
-                            .push_front("Timeline synced from another client".into());
+                    } else if let Some(previous) = self.snapshot.as_ref().filter(|_| refreshed) {
+                        self.activity.push_front(workspace::synced_edit_summary(
+                            &previous.project,
+                            &snapshot.project,
+                        ));
                     }
                     self.activity.truncate(20);
                 }
@@ -1086,6 +1088,7 @@ mod sync_tests {
         assert_eq!(state.selected, Some(1));
         assert_eq!(state.cursor_ms, 200);
         assert_eq!(state.source_in.text, "100");
+        assert_eq!(state.activity[0], "Another client · tracks changed");
         assert!(
             state
                 .activity
@@ -1096,6 +1099,7 @@ mod sync_tests {
         state.apply_timeline_result(Ok(Some(snapshot(edited.clone(), "test-3", "doc-1"))), true);
         assert_eq!(state.selected, Some(1));
         assert_eq!(state.source_in.text, "50");
+        assert_eq!(state.activity[0], "Another client · 1 clip changed");
         assert!(
             state
                 .notice
