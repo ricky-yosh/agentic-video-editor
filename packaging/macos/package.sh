@@ -34,7 +34,7 @@ trap 'rm -rf -- "$stage"' EXIT
 bundle="$stage/AVE.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 cp "$script_dir/Info.plist" "$bundle/Contents/"
-install -m 755 "$script_dir/launch-ave" "$bundle/Contents/MacOS/launch-ave"
+install -m 755 "$repo/packaging/launch-ave" "$bundle/Contents/MacOS/launch-ave"
 install -m 755 "$build_dir/debug/ave" "$bundle/Contents/MacOS/ave-backend"
 install -m 755 "$build_dir/debug/ave-frontend" "$bundle/Contents/MacOS/ave-frontend"
 if [[ -n "$project" ]]; then
