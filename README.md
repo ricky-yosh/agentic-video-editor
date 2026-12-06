@@ -68,7 +68,7 @@ completes.
 Audio and video clips share the same trim and placement operations. On an audio
 track, drag the horizontal gain line vertically to change linear clip gain from
 0% to 200%; the footer shows the value and release commits one undoable edit.
-The clip inspector also offers gain steps, reset to unity, and clip mute.
+Choose **Audio** in the clip inspector for gain steps, reset to unity, and clip mute. Audio-track clips open with these controls visible until you choose a different inspector mode.
 Use the **M** control beside a track name to mute its entire audio contribution
 without hiding video or removing any clips. Muting preserves the prior gain.
 Audio-track clips have fade-in/out shortcuts in the clip inspector, and the
@@ -207,11 +207,11 @@ For scripted checks, confirm `settle.ready` and inspect the timeline clips in th
 In Rune, select **Export** above the viewer to export an MP4 using project
 settings, track its status, or cancel it. Exports continue from their original
 snapshot even if you switch projects or edit the timeline. Keep AVE running
-until completion; export destinations must be new files.
+until completion and choose a new file for each export. After completion, **Show in Finder** (macOS) or **Show in folder** (Linux) reveals the exported MP4.
 
-In Rune, select **Render preview** above the viewer (or in the empty preview). Use the centered **Play/Pause** icon once the preview is ready; its accessible action name and tooltip change with playback state. Drag the timeline ruler to scrub, or use the previous/next frame controls
+In Rune, select **Render preview** above the viewer. Use the centered **Play/Pause** icon once the preview is ready; its accessible action name and tooltip change with playback state. Drag the timeline ruler to scrub, or use the previous/next frame controls
 to pause and step on the project frame grid. Native
-playback is available on macOS with the pinned Rune version. The rendered MP4
+playback is available on macOS with the pinned Rune version. If embedded playback is unavailable, **Open in player** opens the finished render in the default desktop media player. The rendered MP4
 is also available from the CLI.
 
 ```sh

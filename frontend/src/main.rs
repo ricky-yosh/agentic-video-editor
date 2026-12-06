@@ -315,6 +315,13 @@ impl State {
                 if available && !tx.key_repeat() {
                     if self.preview.can_playback() {
                         self.preview.toggle_playback();
+                    } else if self.preview.fallback_available() {
+                        self.notice = Some(
+                            "Playback is unavailable here. Use Open in player to view this render."
+                                .into(),
+                        );
+                    } else if self.preview.rendering() {
+                        self.notice = Some("The preview is still rendering.".into());
                     } else {
                         self.notice = Some("Render a preview before playing.".into());
                     }

@@ -153,6 +153,42 @@ impl Preview {
         matches!(&self.status, Status::Ready { playback, .. } if !matches!(playback, PlayerState::Failed(_)))
     }
 
+    pub(super) fn fallback_available(&self) -> bool {
+        matches!(
+            self.status,
+            Status::Ready {
+                playback: PlayerState::Failed(_),
+                ..
+            }
+        )
+    }
+
+    pub(super) fn rendering(&self) -> bool {
+        matches!(
+            self.status,
+            Status::Starting | Status::Running { .. } | Status::Cancelling
+        )
+    }
+
+    pub(super) fn open_fallback(&mut self, tx: &mut Tx, key_repeat: bool) -> Result<(), String> {
+        if key_repeat {
+            return Ok(());
+        }
+        let Status::Ready {
+            player,
+            playback: PlayerState::Failed(_),
+            ..
+        } = &mut self.status
+        else {
+            return Ok(());
+        };
+        let MediaSource::File(path) = player.source() else {
+            return Ok(());
+        };
+        tx.open_path(path).map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
     pub(super) fn toggle_playback(&self) {
         if let Status::Ready { player, .. } = &self.status {
             if player.is_playing() {
@@ -673,9 +709,8 @@ pub(super) fn view_sized(
                     .on_press_tx(State::import_media),
             );
         }
-        let still = if let Some(key) = preview
-            .thumbnail_key(state.playhead_ms(), state.timeline_duration_ms())
-        {
+        let frame_key = preview.thumbnail_key(state.playhead_ms(), state.timeline_duration_ms());
+        let still = if let Some(key) = &frame_key {
             state.thumbnails.get(&key).map(|pixels| {
                 (
                     pixels,
@@ -724,6 +759,7 @@ pub(super) fn view_sized(
         } else {
             None
         };
+        let frame_pending = frame_key.is_some() && still.is_none();
         if let Some((pixels, caption)) = still {
             let caption_height = if compact || short { 24.0 } else { 38.0 };
             aperture = aperture
@@ -753,30 +789,65 @@ pub(super) fn view_sized(
                                 .color(Color::WHITE)
                                 .font(type_::LABEL),
                         )
-                        .child(if !compact && !short && let Some(path) = &output {
-                            text(path.display().to_string())
-                                .selectable(true)
-                                .key("preview-output")
-                                .w(150.0)
-                                .truncate()
-                                .color(Color::WHITE)
-                                .font(type_::LABEL)
-                                .help(format!("{} · {}", status, path.display()))
-                                .label(format!(
-                                    "Rendered preview file: {}. {}",
-                                    path.display(),
-                                    status
-                                ))
-                        } else {
-                            el().key("preview-status").label(status)
-                        }),
+                        .child(
+                            if !compact
+                                && !short
+                                && let Some(path) = &output
+                            {
+                                text(path.display().to_string())
+                                    .selectable(true)
+                                    .key("preview-output")
+                                    .w(150.0)
+                                    .truncate()
+                                    .color(Color::WHITE)
+                                    .font(type_::LABEL)
+                                    .help(format!("{} · {}", status, path.display()))
+                                    .label(format!(
+                                        "Rendered preview file: {}. {}",
+                                        path.display(),
+                                        status
+                                    ))
+                            } else {
+                                el().key("preview-status").label(status)
+                            },
+                        ),
                 );
+        } else if frame_pending {
+            let key = frame_key.as_ref().expect("pending frame key");
+            aperture = aperture.fill(Color::BLACK).child(
+                text(format!(
+                    "Loading rendered frame · {}",
+                    elapsed_time(key.time_ms)
+                ))
+                .key("preview-frame-loading")
+                .label(format!(
+                    "Loading rendered frame at {}",
+                    elapsed_time(key.time_ms)
+                ))
+                .font(type_::LABEL)
+                .color(Color::WHITE),
+            );
         } else {
             aperture = aperture.child(card);
         }
     }
 
     stage = stage.child(aperture);
+    if let Some(path) = output.as_ref() {
+        stage = stage.child(
+            row().key("preview-output-path-row").w_full().px(8.0).child(
+                text(path.display().to_string())
+                    .key("preview-output-path")
+                    .w_full()
+                    .truncate()
+                    .selectable(true)
+                    .help(path.display().to_string())
+                    .label(format!("Rendered preview file: {}", path.display()))
+                    .font(type_::LABEL)
+                    .color(palette.text_secondary),
+            ),
+        );
+    }
     let timecode = format!(
         "{} / {}",
         elapsed_time(state.playhead_ms()),
@@ -788,26 +859,41 @@ pub(super) fn view_sized(
         timecode.clone()
     };
     let transport_padding = if compact { 8.0 } else { 12.0 };
-    let mut controls = row()
-        .key("preview-controls")
-        .gap(6.0)
-        .items_center()
-        .child(
-            transport_button(
-                "previous-frame",
-                &PREVIOUS,
-                "Previous frame",
-                "Pause and step back one output frame",
-                state.busy || state.refresh_required || state.playhead_ms() == 0,
-                false,
-                palette,
-            )
-            .on_press_tx(|state: &mut State, tx| {
-                state.step_playhead(-1);
-                tx.scroll_into_view_in("cut-horizontal-scroll", "cut-playhead");
-            }),
+    let fallback_output = output.as_ref();
+    let mut controls = row().key("preview-controls").gap(6.0).items_center().child(
+        transport_button(
+            "previous-frame",
+            &PREVIOUS,
+            "Previous frame",
+            "Pause and step back one output frame",
+            state.busy || state.refresh_required || state.playhead_ms() == 0,
+            false,
+            palette,
         )
-        .child(
+        .on_press_tx(|state: &mut State, tx| {
+            state.step_playhead(-1);
+            tx.scroll_into_view_in("cut-horizontal-scroll", "cut-playhead");
+        }),
+    );
+    if let Some(path) = fallback_output {
+        controls = controls.child(
+            button("open-preview-output", "Open in player", false, palette)
+                .h(30.0)
+                .px(8.0)
+                .label(format!(
+                    "Open rendered preview in player: {}",
+                    path.display()
+                ))
+                .help(path.display().to_string())
+                .on_press_tx(|state: &mut State, tx| {
+                    let key_repeat = tx.key_repeat();
+                    if let Err(error) = state.preview.open_fallback(tx, key_repeat) {
+                        state.notice = Some(format!("Could not open rendered preview: {error}"));
+                    }
+                }),
+        );
+    } else {
+        controls = controls.child(
             transport_button(
                 "preview-play-pause",
                 if playing { &PAUSE } else { &PLAY },
@@ -822,37 +908,40 @@ pub(super) fn view_sized(
                 palette,
             )
             .on_press(|state: &mut State| state.preview.toggle_playback()),
+        );
+    }
+    controls = controls.child(
+        transport_button(
+            "next-frame",
+            &NEXT,
+            "Next frame",
+            "Pause and step forward one output frame",
+            state.busy
+                || state.refresh_required
+                || state.playhead_ms() >= state.timeline_duration_ms(),
+            false,
+            palette,
         )
-        .child(
-            transport_button(
-                "next-frame",
-                &NEXT,
-                "Next frame",
-                "Pause and step forward one output frame",
-                state.busy
-                    || state.refresh_required
-                    || state.playhead_ms() >= state.timeline_duration_ms(),
-                false,
-                palette,
-            )
-            .on_press_tx(|state: &mut State, tx| {
-                state.step_playhead(1);
-                tx.scroll_into_view_in("cut-horizontal-scroll", "cut-playhead");
-            }),
-        );
+        .on_press_tx(|state: &mut State, tx| {
+            state.step_playhead(1);
+            tx.scroll_into_view_in("cut-horizontal-scroll", "cut-playhead");
+        }),
+    );
     if !compact {
-        controls = controls.child(
-            transport_button(
-                "restart-preview",
-                &RESTART,
-                "Restart playback",
-                "Restart from the beginning",
-                !can_play,
-                false,
-                palette,
-            )
-            .on_press(|state: &mut State| state.preview.restart()),
-        );
+        if fallback_output.is_none() {
+            controls = controls.child(
+                transport_button(
+                    "restart-preview",
+                    &RESTART,
+                    "Restart playback",
+                    "Restart from the beginning",
+                    !can_play,
+                    false,
+                    palette,
+                )
+                .on_press(|state: &mut State| state.preview.restart()),
+            );
+        }
     }
     let mut transport = row()
         .key("preview-transport")
@@ -946,6 +1035,50 @@ fn elapsed_time(milliseconds: u64) -> String {
 mod tests {
     use super::*;
     use rune::{Cx, Env, Key, KeyEvent, Mods, Runtime, TextEdit, text_input};
+
+    #[test]
+    fn failed_playback_open_requests_native_path_per_activation() {
+        let path =
+            std::env::temp_dir().join(format!("ave-open-preview-{}.mp4", std::process::id()));
+        let mut state = State::new();
+        state.preview.status = Status::Ready {
+            id: 1,
+            player: Player::file(path.clone()),
+            playback: PlayerState::Failed("unsupported".into()),
+            position_ms: 0,
+            settings: RenderSettings::default(),
+        };
+        let mut rt = Runtime::new(
+            state,
+            |state: &State, _: &mut Cx<State>| {
+                let palette = rune::tok::theme(true);
+                super::view_sized(state, true, &palette, 390.0, 460.0)
+            },
+            (390.0, 460.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("open-preview-output").is_some());
+        assert!(rt.find("preview-frame-loading").is_some());
+        rt.update(|state, tx| {
+            state.preview.open_fallback(tx, true).unwrap();
+            state.preview.open_fallback(tx, false).unwrap();
+            state.preview.open_fallback(tx, false).unwrap();
+        });
+        assert_eq!(
+            rt.take_path_requests(),
+            [
+                rune::PathRequest {
+                    path: path.clone(),
+                    action: rune::PathAction::Open,
+                },
+                rune::PathRequest {
+                    path,
+                    action: rune::PathAction::Open,
+                }
+            ]
+        );
+    }
 
     #[test]
     fn rendered_fallback_seek_uses_output_frames_and_clamps_eof() {
