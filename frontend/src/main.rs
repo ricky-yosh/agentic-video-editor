@@ -898,7 +898,10 @@ fn main() {
         state.refresh_required |= state.preview.needs_refresh();
         let export_changed = state.export.poll(tx);
         let mut keys = state.importer.thumbnail_keys();
-        if let Some(key) = state.preview.thumbnail_key() {
+        if let Some(key) = state
+            .preview
+            .thumbnail_key(state.playhead_ms(), state.timeline_duration_ms())
+        {
             keys.insert(0, key);
         }
         let thumbnail_changed = state.thumbnails.poll(
@@ -920,7 +923,15 @@ fn main() {
     #[cfg(target_os = "macos")]
     let app = app.titlebar(rune::Titlebar::new(workspace::HEADER_HEIGHT));
     app.settle_ready(HEADLESS_SETTLE_LIMIT, |state| {
-        !state.busy && state.preview.settled() && state.export.settled() && state.importer.settled()
+        !state.busy
+            && state.preview.settled()
+            && state.export.settled()
+            && state.importer.settled()
+            && state.preview.fallback_thumbnail_settled(
+                state.playhead_ms(),
+                state.timeline_duration_ms(),
+                &state.thumbnails,
+            )
     })
     .run();
 }

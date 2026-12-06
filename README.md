@@ -58,7 +58,10 @@ The editor asynchronously extracts representative source frames for video clips
 and staged import rows. These are read-only stills, not rendered timeline
 frames. Before rendering, the viewer labels an available source still clearly;
 if a render completes but native playback is unavailable, it displays a
-labelled first frame of the rendered file.
+frame from the rendered file at the current playhead, including the final
+rendered frame when the playhead reaches the end. Frame stepping and scrubbing
+continue to work; a new still appears after its asynchronous frame request
+completes.
 
 ### Audio editing
 

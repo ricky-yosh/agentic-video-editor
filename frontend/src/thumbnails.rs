@@ -52,6 +52,9 @@ impl Thumbnails {
     pub fn get(&self, key: &Key) -> Option<&Pixels> {
         self.cache.get(key)?.as_ref()
     }
+    pub fn cached(&self, key: &Key) -> bool {
+        self.cache.contains_key(key)
+    }
     pub fn poll(
         &mut self,
         client: &Client,

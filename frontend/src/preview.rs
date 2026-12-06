@@ -178,10 +178,13 @@ impl Preview {
             position_ms,
             ..
         } = &mut self.status
-            && !matches!(playback, PlayerState::Failed(_))
         {
-            player.seek(milliseconds as f64 / 1_000.0);
-            *position_ms = to_milliseconds(player.time());
+            if matches!(playback, PlayerState::Failed(_)) {
+                *position_ms = milliseconds;
+            } else {
+                player.seek(milliseconds as f64 / 1_000.0);
+                *position_ms = to_milliseconds(player.time());
+            }
         }
     }
 
@@ -231,20 +234,45 @@ impl Preview {
         }
     }
 
-    pub(super) fn thumbnail_key(&self) -> Option<crate::thumbnails::Key> {
+    pub(super) fn thumbnail_key(
+        &self,
+        playhead_ms: u64,
+        duration_ms: u64,
+    ) -> Option<crate::thumbnails::Key> {
         if let Status::Ready {
             player,
             playback: PlayerState::Failed(_),
+            settings,
             ..
         } = &self.status
             && let MediaSource::File(path) = player.source()
         {
+            let time_ms = rendered_frame_time(playhead_ms, duration_ms, settings.fps);
             return Some(crate::thumbnails::Key {
                 path: path.clone(),
-                time_ms: 0,
+                time_ms,
             });
         }
         None
+    }
+
+    pub(super) fn fallback_thumbnail_settled(
+        &self,
+        playhead_ms: u64,
+        duration_ms: u64,
+        thumbnails: &crate::thumbnails::Thumbnails,
+    ) -> bool {
+        if matches!(
+            self.status,
+            Status::Ready {
+                playback: PlayerState::Loading,
+                ..
+            }
+        ) {
+            return false;
+        }
+        self.thumbnail_key(playhead_ms, duration_ms)
+            .is_none_or(|key| thumbnails.cached(&key))
     }
     pub(super) fn settled(&self) -> bool {
         !matches!(
@@ -279,11 +307,14 @@ impl Preview {
         } = &mut self.status
         {
             let now = player.state();
-            let now_ms = to_milliseconds(player.time());
-            changed |= *playback != now || *position_ms != now_ms;
+            let failed = matches!(now, PlayerState::Failed(_));
+            let now_ms = (!failed).then(|| to_milliseconds(player.time()));
+            changed |= *playback != now || now_ms.is_some_and(|ms| *position_ms != ms);
             *playback = now;
-            *position_ms = now_ms;
-            if player.is_playing() || player.is_seeking() {
+            if let Some(now_ms) = now_ms {
+                *position_ms = now_ms;
+            }
+            if !failed && (player.is_playing() || player.is_seeking()) {
                 tx.wake_after(Duration::from_secs(1) / settings.fps.max(1));
             }
         }
@@ -642,11 +673,16 @@ pub(super) fn view_sized(
                     .on_press_tx(State::import_media),
             );
         }
-        let still = if let Some(key) = preview.thumbnail_key() {
+        let still = if let Some(key) = preview
+            .thumbnail_key(state.playhead_ms(), state.timeline_duration_ms())
+        {
             state.thumbnails.get(&key).map(|pixels| {
                 (
                     pixels,
-                    "Rendered first frame · Playback unavailable".to_owned(),
+                    format!(
+                        "Rendered frame · {} · Playback unavailable",
+                        elapsed_time(key.time_ms)
+                    ),
                 )
             })
         } else if matches!(
@@ -688,7 +724,8 @@ pub(super) fn view_sized(
         } else {
             None
         };
-        if let Some((pixels, caption)) = still.filter(|_| !short) {
+        if let Some((pixels, caption)) = still {
+            let caption_height = if compact || short { 24.0 } else { 38.0 };
             aperture = aperture
                 .fill(Color::BLACK)
                 .child(
@@ -701,8 +738,8 @@ pub(super) fn view_sized(
                 .child(
                     row()
                         .key("preview-still-caption")
-                        .absolute(0.0, aperture_h - 38.0)
-                        .size(aperture_w, 38.0)
+                        .absolute(0.0, aperture_h - caption_height)
+                        .size(aperture_w, caption_height)
                         .px(8.0)
                         .gap(6.0)
                         .items_center()
@@ -716,7 +753,7 @@ pub(super) fn view_sized(
                                 .color(Color::WHITE)
                                 .font(type_::LABEL),
                         )
-                        .child(if let Some(path) = &output {
+                        .child(if !compact && !short && let Some(path) = &output {
                             text(path.display().to_string())
                                 .selectable(true)
                                 .key("preview-output")
@@ -883,6 +920,21 @@ fn to_milliseconds(seconds: f64) -> u64 {
     (seconds * 1_000.0).round() as u64
 }
 
+// FFmpeg's accurate `-ss` seek returns the frame at or after the requested
+// timestamp. Use floor-millisecond frame starts so the requested timestamp is
+// still within the intended frame, then clamp EOF seeks to the final frame.
+fn rendered_frame_time(position_ms: u64, duration_ms: u64, fps: u32) -> u64 {
+    if duration_ms == 0 || fps == 0 {
+        return 0;
+    }
+    let fps = u128::from(fps);
+    let duration = u128::from(duration_ms);
+    let frames = (duration * fps).div_ceil(1_000);
+    let last_frame = frames.saturating_sub(1);
+    let frame = (u128::from(position_ms.min(duration_ms)) * fps / 1_000).min(last_frame);
+    (frame * 1_000 / fps).min(duration) as u64
+}
+
 fn elapsed_time(milliseconds: u64) -> String {
     let minutes = milliseconds / 60_000;
     let seconds = milliseconds / 1_000 % 60;
@@ -894,6 +946,20 @@ fn elapsed_time(milliseconds: u64) -> String {
 mod tests {
     use super::*;
     use rune::{Cx, Env, Key, KeyEvent, Mods, Runtime, TextEdit, text_input};
+
+    #[test]
+    fn rendered_fallback_seek_uses_output_frames_and_clamps_eof() {
+        for (fps, frame_times, seek_times) in [
+            (30, [0, 34, 67, 1_000], [0, 33, 66, 966]),
+            (60, [0, 17, 34, 1_000], [0, 16, 33, 983]),
+        ] {
+            for (frame_time, seek_time) in frame_times.into_iter().zip(seek_times) {
+                assert_eq!(rendered_frame_time(frame_time, 1_000, fps), seek_time);
+            }
+        }
+        assert_eq!(rendered_frame_time(10, 0, 30), 0);
+    }
+
     #[test]
     fn viewer_space_is_scoped_and_respects_text_and_dialog_focus() {
         fn view(state: &State, _: &mut Cx<State>) -> El {
