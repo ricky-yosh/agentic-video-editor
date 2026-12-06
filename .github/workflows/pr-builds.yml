@@ -1,0 +1,141 @@
+name: PR checks and builds
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ave-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macOS arm64
+            runner: macos-26
+            archive: ave-macos-arm64.zip
+          - platform: Linux x64
+            runner: ubuntu-24.04
+            archive: ave-linux-x64.tar.gz
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust and media dependencies
+        shell: bash
+        run: |
+          printf 'CARGO_TARGET_DIR=%s/ave-target\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          rustup update stable --no-self-update
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            brew list --versions ffmpeg || brew install ffmpeg
+          else
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg libwayland-dev libxkbcommon-dev libxkbcommon-x11-0
+          fi
+          ffprobe -version
+          ffmpeg -hide_banner -encoders | grep -w libx264
+      - name: Test backend
+        run: cargo test --locked
+      - name: Test Rune frontend
+        run: cargo test --locked --manifest-path frontend/Cargo.toml
+      - name: Package and check the preview
+        shell: bash
+        env:
+          ARCHIVE: ${{ matrix.archive }}
+        run: |
+          mkdir -p dist
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            packaging/macos/package.sh dist/AVE.app
+            codesign --verify --strict --deep dist/AVE.app
+            dist/AVE.app/Contents/MacOS/ave-backend --version
+            dist/AVE.app/Contents/MacOS/launch-ave --help
+            ditto -c -k --keepParent dist/AVE.app "dist/$ARCHIVE"
+          else
+            packaging/linux/package.sh "dist/$ARCHIVE"
+            tar -xzf "dist/$ARCHIVE" -C dist
+            dist/AVE/ave-backend --version
+            dist/AVE/launch-ave --help
+          fi
+      - name: Upload preview
+        id: preview
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.archive }}
+          path: dist/${{ matrix.archive }}
+          archive: false
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 14
+      - name: Link the download in the job summary
+        env:
+          ARCHIVE: ${{ matrix.archive }}
+          ARTIFACT_URL: ${{ steps.preview.outputs.artifact-url }}
+        run: printf '[Download %s](%s)\n' "$ARCHIVE" "$ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"
+
+  comment:
+    name: Update PR build comment
+    needs: build
+    if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      pull-requests: write
+    steps:
+      - uses: actions/github-script@v9
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const issue = { ...context.repo, issue_number: pr.number };
+            const latest = await github.rest.pulls.get({ ...context.repo, pull_number: pr.number });
+            if (latest.data.state !== 'open' || latest.data.head.sha !== pr.head.sha) return;
+
+            const marker = '<!-- ave-pr-builds -->';
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
+              ...context.repo, run_id: context.runId,
+            });
+            const downloads = [
+              ['macOS (Apple Silicon)', 'ave-macos-arm64.zip'],
+              ['Linux (x64)', 'ave-linux-x64.tar.gz'],
+            ].map(([label, filename]) => {
+              const artifact = artifacts.find(item => item.name === filename && !item.expired);
+              return artifact
+                ? `- [${label}](${runUrl}/artifacts/${artifact.id})`
+                : `- ${label} · build unavailable`;
+            });
+
+            const status = process.env.BUILD_RESULT === 'success'
+              ? 'Tests and packaging passed on both platforms.'
+              : 'At least one platform check failed. See the workflow for details.';
+            const body = [
+              marker,
+              `### AVE previews for \`${pr.head.sha.slice(0, 7)}\``,
+              '',
+              status,
+              '',
+              ...downloads,
+              '',
+              `[Workflow run](${runUrl}) · Sign in to download. Artifacts are retained for up to 14 days.`,
+            ].join('\n');
+
+            const comments = await github.paginate(github.rest.issues.listComments, issue);
+            const previous = comments.find(comment =>
+              comment.user?.login === 'github-actions[bot]' && comment.body?.startsWith(marker)
+            );
+            if (previous) {
+              await github.rest.issues.updateComment({ ...context.repo, comment_id: previous.id, body });
+            } else {
+              await github.rest.issues.createComment({ ...issue, body });
+            }

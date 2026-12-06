@@ -333,6 +333,22 @@ at startup, use the existing two-argument packaging form:
 The optional startup project is used in place, never copied or moved.
 Use the packaged app's own path in the CLI command if it is outside Applications.
 
+### Try a pull request build
+
+The **PR checks and builds** workflow runs the backend and Rune tests on macOS
+arm64 and Ubuntu 24.04 x64. When a platform passes, its preview archive is
+available in the workflow run's **Artifacts** section. Same-repository PRs
+also get a comment with the download links.
+
+- **macOS** — extract `ave-macos-arm64.zip` and open the included `AVE.app`.
+  It is an ad-hoc-signed test build.
+- **Linux** — extract `ave-linux-x64.tar.gz` and run `./AVE/launch-ave` on an
+  x64 Ubuntu 24.04 desktop with `libwayland-client0`, `libxkbcommon0`,
+  a Vulkan driver, and a desktop file-dialog portal. On X11, also install
+  `libxkbcommon-x11-0`.
+
+Install FFmpeg with `libx264` and `ffprobe` on the test machine for both builds.
+
 ## Local API
 
 Send one JSON-RPC 2.0 request or batch followed by a newline per connection.
