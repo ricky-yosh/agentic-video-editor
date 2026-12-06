@@ -2,12 +2,7 @@
 
 set -eu
 bin_dir="$(cd -- "$(dirname -- "$0")" && pwd)"
-platform="$(uname -s)"
-interactive_macos=false
-if [[ "$platform" == Darwin ]]; then
-    export PATH="/opt/homebrew/bin:/usr/local/bin:${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}"
-    if [[ $# -eq 0 ]]; then interactive_macos=true; fi
-fi
+export PATH="/opt/homebrew/bin:/usr/local/bin:${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}"
 work="$(/usr/bin/mktemp -d /tmp/ave-app.XXXXXX)"
 export AVE_SOCKET="$work/ave.sock"
 backend_pid=
@@ -28,16 +23,26 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
 
-launch_error() {
+fail() {
     printf '%s\n' "$1" >&2
-    if [[ "$interactive_macos" == true ]]; then
+    if [[ $# -eq 1 ]]; then
         /usr/bin/osascript -e 'on run argv' -e 'display alert "AVE could not start" message (item 1 of argv)' -e 'end run' "$1" >/dev/null 2>&1 || true
     fi
     exit 1
 }
 
+launch_error() {
+    if [[ "$interactive" = true ]]; then
+        fail "$1"
+    else
+        fail "$1" no-dialog
+    fi
+}
+
+interactive=false
+if [[ $# -eq 0 ]]; then interactive=true; fi
 project=
-if [[ "$platform" == Darwin && -f "$bin_dir/../Resources/project-path" ]]; then
+if [[ -f "$bin_dir/../Resources/project-path" ]]; then
     project="$(cat "$bin_dir/../Resources/project-path")"
 fi
 "$bin_dir/ave-backend" serve --discover >"$work/backend.log" 2>&1 &
@@ -55,7 +60,7 @@ if [[ "$ready" != true ]] || ! kill -0 "$backend_pid" 2>/dev/null; then
     launch_error "The backend did not start. $(cat "$work/backend.log")"
 fi
 if [[ -n "$project" ]] && ! result="$("$bin_dir/ave-backend" open "$project" 2>&1)"; then
-    if [[ "$interactive_macos" == true ]]; then
+    if [[ "$interactive" = true ]]; then
         /usr/bin/osascript -e 'on run argv' -e 'display alert "AVE could not open the startup project" message (item 1 of argv)' -e 'end run' "$result" >/dev/null 2>&1 || true
     else
         launch_error "The startup project could not be opened. $result"
