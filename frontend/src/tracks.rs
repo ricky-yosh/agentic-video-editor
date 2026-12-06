@@ -513,6 +513,10 @@ pub(super) fn clip_controls(clip: &Clip, project: &Project, state: &State, palet
                 ),
         );
     let mut content = col()
+        .key(match mode {
+            ClipInspectorMode::Timing => "clip-timing-controls",
+            ClipInspectorMode::Audio => "clip-audio-controls",
+        })
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -814,7 +818,8 @@ pub(super) fn clip_controls(clip: &Clip, project: &Project, state: &State, palet
         .iter()
         .any(|track| track.id == clip.track_id && track.layout == TrackLayout::Ripple)
     {
-        content = content.child(ripple_controls(clip, project, disabled, palette));
+        content = content
+            .child(ripple_controls(clip, project, disabled, palette).key("clip-ripple-controls"));
     }
     content = content.child(clip_media_controls(
         clip,
@@ -834,6 +839,7 @@ fn clip_media_controls(
     remove_label: &str,
 ) -> El {
     col()
+        .key("clip-media-controls")
         .w_full()
         .gap(6.0)
         .child(text("Media").font(type_::SECTION).color(palette.text))
