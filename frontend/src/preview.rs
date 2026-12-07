@@ -759,7 +759,6 @@ pub(super) fn view_sized(
         } else {
             None
         };
-        let frame_pending = frame_key.is_some() && still.is_none();
         if let Some((pixels, caption)) = still {
             let caption_height = if compact || short { 24.0 } else { 38.0 };
             aperture = aperture
@@ -812,20 +811,19 @@ pub(super) fn view_sized(
                             },
                         ),
                 );
-        } else if frame_pending {
-            let key = frame_key.as_ref().expect("pending frame key");
+        } else if let Some(key) = &frame_key {
+            let (status_key, status) = if state.thumbnails.cached(key) {
+                ("preview-frame-unavailable", "Rendered frame unavailable")
+            } else {
+                ("preview-frame-loading", "Loading rendered frame")
+            };
+            let time = elapsed_time(key.time_ms);
             aperture = aperture.fill(Color::BLACK).child(
-                text(format!(
-                    "Loading rendered frame · {}",
-                    elapsed_time(key.time_ms)
-                ))
-                .key("preview-frame-loading")
-                .label(format!(
-                    "Loading rendered frame at {}",
-                    elapsed_time(key.time_ms)
-                ))
-                .font(type_::LABEL)
-                .color(Color::WHITE),
+                text(format!("{status} · {time}"))
+                    .key(status_key)
+                    .label(format!("{status} at {time}"))
+                    .font(type_::LABEL)
+                    .color(Color::WHITE),
             );
         } else {
             aperture = aperture.child(card);
@@ -1078,6 +1076,75 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn failed_rendered_frame_replaces_loading_message_and_keeps_open_action() {
+        let root = std::env::temp_dir().join(format!(
+            "ave-frame-failure-{}-{:?}",
+            std::process::id(),
+            Instant::now()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let mut editor = ave::model::Editor::default();
+        let project = editor.create(&root.join("project.ave.json")).unwrap();
+        drop(editor);
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let mut state = State::new();
+        state.client = Client::new(root.join("missing.sock"));
+        state.snapshot = Some(ave::rpc::TimelineSnapshot {
+            project,
+            path: None,
+            document_id: Some("test".into()),
+            revision: "test-1".into(),
+            can_undo: false,
+            can_redo: false,
+        });
+        state.preview.status = Status::Ready {
+            id: 1,
+            player: Player::file(root.join("preview.mp4")),
+            playback: PlayerState::Failed("unsupported".into()),
+            position_ms: 0,
+            settings: RenderSettings::default(),
+        };
+
+        let key = state.preview.thumbnail_key(0, 0).unwrap();
+        let mut rt = Runtime::new(
+            state,
+            |state: &State, _: &mut Cx<State>| {
+                let palette = rune::tok::theme(true);
+                super::view_sized(state, true, &palette, 390.0, 460.0)
+            },
+            (390.0, 460.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("preview-frame-loading").is_some());
+
+        rt.update(|state, _| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !state.thumbnails.cached(&key) {
+                state.thumbnails.poll(
+                    &state.client,
+                    state.snapshot.as_ref(),
+                    false,
+                    None,
+                    vec![key.clone()],
+                );
+                assert!(
+                    Instant::now() < deadline,
+                    "thumbnail request did not settle"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(state.thumbnails.get(&key).is_none());
+        });
+
+        rt.frame(0.016);
+        assert!(rt.find("preview-frame-loading").is_none());
+        assert!(rt.find("preview-frame-unavailable").is_some());
+        assert!(rt.find("open-preview-output").is_some());
     }
 
     #[test]
