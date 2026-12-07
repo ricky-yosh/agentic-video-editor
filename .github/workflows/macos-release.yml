@@ -1,0 +1,56 @@
+name: Publish macOS release
+
+"on":
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ave-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and publish macOS arm64 DMG
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      DMG: AVE-${{ github.ref_name }}-macos-arm64.dmg
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install build and media dependencies
+        shell: bash
+        run: |
+          printf 'CARGO_TARGET_DIR=%s/ave-target\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          rustup update stable --no-self-update
+          brew list --versions ffmpeg || brew install ffmpeg
+          ffprobe -version
+          ffmpeg -hide_banner -encoders | grep -w libx264
+      - name: Build and verify the app
+        shell: bash
+        run: |
+          mkdir -p dist/dmg
+          packaging/macos/package.sh dist/dmg/AVE.app
+          codesign --verify --strict --deep dist/dmg/AVE.app
+          dist/dmg/AVE.app/Contents/MacOS/ave-backend --version
+          dist/dmg/AVE.app/Contents/MacOS/launch-ave --help
+      - name: Create and verify the DMG
+        shell: bash
+        run: |
+          ln -s /Applications dist/dmg/Applications
+          hdiutil create -volname AVE -srcfolder dist/dmg -format UDZO "dist/$DMG"
+          hdiutil verify "dist/$DMG"
+      - name: Publish GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "dist/$DMG" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            --notes 'Apple Silicon test build. The app is ad-hoc signed and requires FFmpeg with libx264 and ffprobe on the Mac.'
