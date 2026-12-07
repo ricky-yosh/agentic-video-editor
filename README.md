@@ -68,7 +68,7 @@ completes.
 Audio and video clips share the same trim and placement operations. On an audio
 track, drag the horizontal gain line vertically to change linear clip gain from
 0% to 200%; the footer shows the value and release commits one undoable edit.
-Choose **Audio** in the clip inspector for gain steps, reset to unity, and clip mute. Audio-track clips open with these controls visible until you choose a different inspector mode.
+Choose **Audio** in the clip inspector to type an exact gain percentage, adjust it in 10% steps, reset to 100%, or mute the clip. Return applies a typed value and Escape restores the saved value. Audio-track clips open with these controls visible until you choose a different inspector mode.
 Use the **M** control beside a track name to mute its entire audio contribution
 without hiding video or removing any clips. Muting preserves the prior gain.
 Audio-track clips have fade-in/out shortcuts in the clip inspector, and the

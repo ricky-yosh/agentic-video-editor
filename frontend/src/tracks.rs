@@ -503,15 +503,37 @@ pub(super) fn clip_controls(clip: &Clip, project: &Project, state: &State, palet
         .gap(6.0)
         .child(
             row()
+                .key("clip-gain-controls")
                 .w_full()
                 .items_center()
                 .gap(4.0)
                 .child(
-                    text(format!("Gain {}%", clip.gain_percent))
-                        .grow(1.0)
+                    text("Gain")
                         .font(type_::LABEL)
-                        .color(palette.text),
+                        .color(palette.text_secondary),
                 )
+                .child(
+                    text_input(&state.clip_gain, type_::BODY)
+                        .single_line()
+                        .key("clip-gain-percent")
+                        .label("Clip gain in percent, 0 to 200")
+                        .help("Enter a whole percent from 0 to 200. Return applies; Escape restores the saved value.")
+                        .w(52.0)
+                        .h(30.0)
+                        .px(6.0)
+                        .align_y(Align::Center)
+                        .radius(6.0)
+                        .fill(palette.bg)
+                        .border(1.0, palette.card_border)
+                        .color(palette.text)
+                        .caret(palette.text, palette.text.alpha(0.25))
+                        .disabled(disabled)
+                        .read_only(disabled)
+                        .on_edit(|state: &mut State| &mut state.clip_gain)
+                        .on_submit(|state: &mut State, _| state.commit_clip_gain())
+                        .on_escape(|state: &mut State, _| state.cancel_clip_gain()),
+                )
+                .child(text("%").font(type_::LABEL).color(palette.text_secondary))
                 .child(
                     button(
                         "gain-down",
@@ -519,15 +541,12 @@ pub(super) fn clip_controls(clip: &Clip, project: &Project, state: &State, palet
                         disabled || clip.gain_percent == 0,
                         palette,
                     )
+                    .px(7.0)
                     .on_press({
                         let clip_id = clip.id;
                         let gain_percent = clip.gain_percent.saturating_sub(10);
                         move |state: &mut State| {
-                            state.submit(TimelineEdit::SetClipAudio {
-                                clip_id,
-                                gain_percent: Some(gain_percent),
-                                muted: None,
-                            })
+                            state.set_clip_gain(clip_id, gain_percent)
                         }
                     }),
                 )
@@ -538,15 +557,12 @@ pub(super) fn clip_controls(clip: &Clip, project: &Project, state: &State, palet
                         disabled || clip.gain_percent == 100,
                         palette,
                     )
+                    .px(7.0)
                     .help("Reset gain to 100%")
                     .on_press({
                         let clip_id = clip.id;
                         move |state: &mut State| {
-                            state.submit(TimelineEdit::SetClipAudio {
-                                clip_id,
-                                gain_percent: Some(100),
-                                muted: None,
-                            })
+                                state.set_clip_gain(clip_id, 100)
                         }
                     }),
                 )
@@ -557,15 +573,12 @@ pub(super) fn clip_controls(clip: &Clip, project: &Project, state: &State, palet
                         disabled || clip.gain_percent == 200,
                         palette,
                     )
+                    .px(7.0)
                     .on_press({
                         let clip_id = clip.id;
                         let gain_percent = (clip.gain_percent + 10).min(200);
                         move |state: &mut State| {
-                            state.submit(TimelineEdit::SetClipAudio {
-                                clip_id,
-                                gain_percent: Some(gain_percent),
-                                muted: None,
-                            })
+                            state.set_clip_gain(clip_id, gain_percent)
                         }
                     }),
                 ),
@@ -996,7 +1009,7 @@ mod tests {
     use super::*;
     use ave::model::Editor;
     use ave::rpc::TimelineSnapshot;
-    use rune::{Cx, Env, Runtime};
+    use rune::{Cx, Env, Key, KeyEvent, Mods, Runtime};
 
     #[test]
     fn empty_audio_track_can_open_its_own_import_staging() {
@@ -1106,6 +1119,34 @@ mod tests {
         let mut rt = Runtime::new(state, view, (320.0, 640.0), Env::new(true, 1.0));
         rt.frame(0.0);
         assert!(rt.find("gain-up").is_some(), "audio clips open on Audio");
+        assert!(rt.find("clip-gain-percent").is_some());
+        rt.update(|state, tx| {
+            state.clip_gain = TextEdit::new("201");
+            tx.focus("clip-gain-percent", false);
+        });
+        rt.frame(0.008);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+        assert!(
+            rt.state
+                .notice
+                .as_deref()
+                .is_some_and(|note| note.contains("0 and 200"))
+        );
+        assert!(!rt.state.busy, "out-of-range gain is not submitted");
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.024);
+        assert_eq!(rt.state.clip_gain.text, "100", "Escape restores saved gain");
+        assert!(
+            rt.state.notice.is_none(),
+            "Escape clears the gain validation notice"
+        );
         assert!(rt.find("audio-fade-Fade in").is_some());
         let (x, y) = rt.find("clip-mode-timing").unwrap();
         rt.pointer_down(x, y);
@@ -1149,6 +1190,71 @@ mod tests {
         rt.frame(0.064);
         assert!(rt.state.busy, "gain click submits an edit");
 
+        drop(rt);
+        drop(editor);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn exact_gain_entry_submits_on_return() {
+        let root = std::env::temp_dir().join(format!(
+            "ave-exact-gain-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("project.ave.json");
+        let mut editor = Editor::default();
+        let mut project = editor.create(&path).unwrap();
+        project.clips.push(Clip {
+            id: 1,
+            track_id: 1,
+            path: root.join("source.mp4"),
+            start_ms: 0,
+            duration_ms: 1_000,
+            source_in_ms: 0,
+            source_out_ms: 1_000,
+            media_duration_ms: 1_000,
+            gain_percent: 100,
+            muted: false,
+        });
+        let mut state = State::new();
+        state.client = ave::rpc::Client::new(root.join("unused.sock"));
+        state.selected = Some(1);
+        state.clip_inspector_mode = Some(ClipInspectorMode::Audio);
+        state.clip_gain = TextEdit::new("73");
+        state.snapshot = Some(TimelineSnapshot {
+            project,
+            path: Some(path),
+            document_id: Some("test-document".into()),
+            revision: "test-1".into(),
+            can_undo: false,
+            can_redo: false,
+        });
+        fn view(state: &State, _: &mut Cx<State>) -> El {
+            let project = &state.snapshot.as_ref().unwrap().project;
+            clip_controls(&project.clips[0], project, state, &rune::tok::theme(true))
+        }
+        let mut rt = Runtime::new(state, view, (264.0, 640.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let gain_row = rt.presented("clip-gain-controls").unwrap().0;
+        let gain_up = rt.presented("gain-up").unwrap().0;
+        assert!(
+            gain_up[0] + gain_up[2] <= gain_row[0] + gain_row[2],
+            "gain controls fit their row: row={gain_row:?}, button={gain_up:?}"
+        );
+        rt.update(|_, tx| tx.focus("clip-gain-percent", false));
+        rt.frame(0.016);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.032);
+        assert!(rt.state.busy, "Return submits the exact gain edit");
+        assert_eq!(rt.state.clip_gain.text, "73");
         drop(rt);
         drop(editor);
         std::fs::remove_dir_all(root).unwrap();

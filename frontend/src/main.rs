@@ -83,6 +83,7 @@ struct State {
     waveforms: waveform::Waveforms,
     thumbnails: thumbnails::Thumbnails,
     timeline_zoom: u8,
+    clip_gain: TextEdit,
     source_in: TextEdit,
     source_out: TextEdit,
     target_track: TextEdit,
@@ -129,6 +130,7 @@ impl State {
             waveforms: waveform::Waveforms::default(),
             thumbnails: thumbnails::Thumbnails::default(),
             timeline_zoom: 0,
+            clip_gain: TextEdit::new("100"),
             source_in: TextEdit::default(),
             source_out: TextEdit::default(),
             target_track: TextEdit::default(),
@@ -180,6 +182,8 @@ impl State {
             self.selected = None;
             return;
         };
+        let gain_changed = previous.is_none_or(|old| old.gain_percent != clip.gain_percent);
+        let gain_percent = clip.gain_percent;
         let (source_in, source_out, track_id, start_ms) = (
             clip.source_in_ms,
             clip.source_out_ms,
@@ -198,6 +202,9 @@ impl State {
             self.target_track = TextEdit::new(track_id.to_string());
             self.placement_choosing = false;
             self.timeline_start = TextEdit::new(start_ms.to_string());
+        }
+        if gain_changed {
+            self.clip_gain = TextEdit::new(gain_percent.to_string());
         }
     }
 
@@ -253,6 +260,65 @@ impl State {
             source_in_ms,
             source_out_ms,
         });
+    }
+
+    fn commit_clip_gain(&mut self) {
+        if self.busy || self.refresh_required {
+            return;
+        }
+        let Some(clip) = self.selected_clip() else {
+            return;
+        };
+        let Ok(gain_percent) = self.clip_gain.text.trim().parse::<u16>() else {
+            self.notice = Some("Enter a whole number from 0 to 200 for clip gain.".into());
+            return;
+        };
+        if gain_percent > 200 {
+            self.notice = Some("Clip gain must be between 0 and 200%".into());
+            return;
+        }
+        self.set_clip_gain(clip.id, gain_percent);
+    }
+
+    fn cancel_clip_gain(&mut self) {
+        if let Some(clip) = self.selected_clip() {
+            self.clip_gain = TextEdit::new(clip.gain_percent.to_string());
+        }
+        self.clear_clip_gain_notice();
+    }
+
+    fn clear_clip_gain_notice(&mut self) {
+        if self.notice.as_deref().is_some_and(|notice| {
+            notice.starts_with("Clip gain")
+                || notice.starts_with("Enter a whole number from 0 to 200")
+        }) {
+            self.notice = None;
+        }
+    }
+
+    fn set_clip_gain(&mut self, clip_id: u64, gain_percent: u16) {
+        if self.busy || self.refresh_required || gain_percent > 200 {
+            return;
+        }
+        let Some(clip) = self.snapshot.as_ref().and_then(|snapshot| {
+            snapshot
+                .project
+                .clips
+                .iter()
+                .find(|clip| clip.id == clip_id)
+        }) else {
+            return;
+        };
+        let current = clip.gain_percent;
+        self.clip_gain = TextEdit::new(gain_percent.to_string());
+        self.clear_clip_gain_notice();
+        if gain_percent != current {
+            self.submit(TimelineEdit::SetClipAudio {
+                clip_id,
+                gain_percent: Some(gain_percent),
+                muted: None,
+            });
+        }
     }
 
     fn undo_redo_shortcut(&mut self, key: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
