@@ -337,131 +337,132 @@ fn form(state: &State, disabled: bool, palette: &Theme) -> El {
         .min_w(0.0)
         .min_h(0.0)
         .gap(8.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
         .child(
-            text(if state.titles.selected.is_some() {
-                format!(
-                    "Selected title · {}",
-                    draft.text.text.lines().next().unwrap_or("Untitled")
-                )
-            } else {
-                "New title".into()
-            })
-            .key("title-editor-heading")
-            .w_full()
-            .truncate()
-            .font(type_::SECTION)
-            .color(palette.text),
-        )
-        .child(field("title-text", "Text", &draft.text, |draft| &mut draft.text).w_full())
-        .child(
-            row()
-                .key("title-timing")
+            col()
+                .key("title-fields")
                 .w_full()
-                .gap(8.0)
-                .child(field("title-start", "Start (ms)", &draft.start, |draft| {
-                    &mut draft.start
-                }))
-                .child(field(
-                    "title-duration",
-                    "Duration (ms)",
-                    &draft.duration,
-                    |draft| &mut draft.duration,
-                )),
-        )
-        .child(
-            row()
-                .key("title-position")
-                .w_full()
-                .gap(8.0)
-                .child(field("title-x", "X position (%)", &draft.x, |draft| {
-                    &mut draft.x
-                }))
-                .child(field("title-y", "Y position (%)", &draft.y, |draft| {
-                    &mut draft.y
-                }))
-                .child(field("title-size", "Size (px)", &draft.size, |draft| {
-                    &mut draft.size
-                })),
-        )
-        .child(
-            row()
-                .key("title-colors")
-                .w_full()
-                .gap(8.0)
+                .grow(1.0)
+                .min_h(0.0)
+                .gap(2.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(field("title-text", "Text", &draft.text, |draft| &mut draft.text).w_full())
                 .child(
                     row()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .items_center()
-                        .gap(5.0)
-                        .child(swatch("text-color-swatch", &draft.color.text, palette))
-                        .child(field("title-color", "Text color", &draft.color, |draft| {
-                            &mut draft.color
+                        .key("title-timing")
+                        .w_full()
+                        .gap(8.0)
+                        .child(field("title-start", "Start (ms)", &draft.start, |draft| {
+                            &mut draft.start
+                        }))
+                        .child(field(
+                            "title-duration",
+                            "Duration (ms)",
+                            &draft.duration,
+                            |draft| &mut draft.duration,
+                        )),
+                )
+                .child(
+                    row()
+                        .key("title-position")
+                        .w_full()
+                        .gap(8.0)
+                        .child(field("title-x", "X position (%)", &draft.x, |draft| {
+                            &mut draft.x
+                        }))
+                        .child(field("title-y", "Y position (%)", &draft.y, |draft| {
+                            &mut draft.y
+                        }))
+                        .child(field("title-size", "Size (px)", &draft.size, |draft| {
+                            &mut draft.size
                         })),
                 )
                 .child(
                     row()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .items_center()
-                        .gap(5.0)
-                        .child(swatch(
-                            "background-color-swatch",
-                            if draft.solid {
-                                &draft.background.text
-                            } else {
-                                ""
-                            },
+                        .key("title-colors")
+                        .w_full()
+                        .gap(8.0)
+                        .child(
+                            row()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .items_center()
+                                .gap(5.0)
+                                .child(swatch("text-color-swatch", &draft.color.text, palette))
+                                .child(field("title-color", "Text color", &draft.color, |draft| {
+                                    &mut draft.color
+                                })),
+                        )
+                        .child(
+                            row()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .items_center()
+                                .gap(5.0)
+                                .child(swatch(
+                                    "background-color-swatch",
+                                    if draft.solid {
+                                        &draft.background.text
+                                    } else {
+                                        ""
+                                    },
+                                    palette,
+                                ))
+                                .child(input(
+                                    "title-background-color",
+                                    "Background color",
+                                    &draft.background,
+                                    |draft| &mut draft.background,
+                                    disabled || !draft.solid,
+                                    palette,
+                                )),
+                        ),
+                )
+                .child(
+                    row()
+                        .key("title-style")
+                        .w_full()
+                        .gap(8.0)
+                        .child(choice(
+                            "title-alignment",
+                            "Alignment",
+                            alignment,
+                            State::cycle_title_alignment,
+                            disabled,
                             palette,
                         ))
-                        .child(input(
-                            "title-background-color",
-                            "Background color",
-                            &draft.background,
-                            |draft| &mut draft.background,
-                            disabled || !draft.solid,
+                        .child(choice(
+                            "title-weight",
+                            "Weight",
+                            weight,
+                            State::toggle_title_weight,
+                            disabled,
+                            palette,
+                        ))
+                        .child(choice(
+                            "title-background",
+                            "Background",
+                            mode,
+                            State::toggle_title_background,
+                            disabled,
                             palette,
                         )),
+                )
+                .child(
+                    text("Render preview to see the saved title.")
+                        .font(type_::LABEL)
+                        .color(palette.text_secondary),
                 ),
         )
         .child(
-            row()
-                .key("title-style")
+            col()
+                .key("title-action-footer")
                 .w_full()
-                .gap(8.0)
-                .child(choice(
-                    "title-alignment",
-                    "Alignment",
-                    alignment,
-                    State::cycle_title_alignment,
-                    disabled,
-                    palette,
-                ))
-                .child(choice(
-                    "title-weight",
-                    "Weight",
-                    weight,
-                    State::toggle_title_weight,
-                    disabled,
-                    palette,
-                ))
-                .child(choice(
-                    "title-background",
-                    "Background",
-                    mode,
-                    State::toggle_title_background,
-                    disabled,
-                    palette,
-                )),
-        )
-        .child(actions)
-        .child(
-            text("Render preview to see the saved title.")
-                .font(type_::LABEL)
-                .color(palette.text_secondary),
+                .padding(8.0)
+                .fill(palette.card)
+                .border_sides([1.0, 0.0, 0.0, 0.0], palette.separator)
+                .child(actions),
         )
 }
 
@@ -511,7 +512,7 @@ fn input(
         .on_edit(move |state: &mut State| access(&mut state.titles.draft));
     if key == "title-text" {
         control = control
-            .h(56.0)
+            .h(44.0)
             .align_y(Align::Start)
             .on_submit(|state: &mut State, _| {
                 state.titles.draft.text.insert("\n");
