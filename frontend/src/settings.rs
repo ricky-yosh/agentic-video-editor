@@ -61,9 +61,17 @@ impl SettingsEditor {
             || value(&self.fps) != Some(self.current.fps)
     }
 
-    fn patch(&self) -> Option<SettingsPatch> {
-        let (width, height, fps) = (value(&self.width)?, value(&self.height)?, value(&self.fps)?);
-        Some(SettingsPatch {
+    fn patch(&self) -> Result<SettingsPatch, String> {
+        let integer = |field: &TextEdit, label: &str| {
+            value(field).ok_or_else(|| format!("Enter a whole number for {label}."))
+        };
+        let width = integer(&self.width, "width")?;
+        let height = integer(&self.height, "height")?;
+        let fps = integer(&self.fps, "frame rate")?;
+        RenderSettings { width, height, fps }
+            .validate()
+            .map_err(|error| error.to_string())?;
+        Ok(SettingsPatch {
             width: (width != self.current.width).then_some(width),
             height: (height != self.current.height).then_some(height),
             fps: (fps != self.current.fps).then_some(fps),
@@ -102,8 +110,7 @@ impl State {
         if self.busy || self.refresh_required || !self.settings.is_dirty() {
             return;
         }
-        let Some(settings) = self.settings.patch() else {
-            self.notice = Some("Enter whole numbers for width, height, and frame rate.".into());
+        let Ok(settings) = self.settings.patch() else {
             return;
         };
         self.submit(TimelineEdit::SetSettings { settings });
@@ -114,22 +121,25 @@ pub(super) fn view(state: &State, palette: &Theme) -> El {
     let editor = &state.settings;
     let disabled = state.busy || state.refresh_required;
     let dirty = editor.is_dirty();
+    let validation = editor.patch().err();
     let current = editor.current;
     let saved = format!(
         "Current project · {} × {} at {} fps",
         current.width, current.height, current.fps
     );
-    let mut content = col()
+    col()
         .key("settings-content")
         .w_full()
         .gap(16.0)
         .child(message("current-settings", &saved, palette))
         .child(
-            text(if dirty {
-                "Unsaved settings draft · apply to saved project"
+            text(validation.as_deref().unwrap_or(if editor.review {
+                "The timeline changed. Review your settings before applying."
+            } else if dirty {
+                "Unapplied changes"
             } else {
-                "Settings match saved project"
-            })
+                "Settings are up to date"
+            }))
             .key("settings-draft-status")
             .role("status")
             .font(type_::BODY)
@@ -174,29 +184,17 @@ pub(super) fn view(state: &State, palette: &Theme) -> El {
                 .child(
                     button(
                         "save-settings",
-                        if editor.review {
-                            "Apply draft"
-                        } else {
-                            "Save settings"
-                        },
-                        disabled || !dirty,
+                        "Apply settings",
+                        disabled || !dirty || validation.is_some(),
                         palette,
                     )
                     .on_press(State::save_settings),
                 )
                 .child(
-                    button("reset-settings", "Reset", state.busy || !dirty, palette)
+                    button("reset-settings", "Revert", state.busy || !dirty, palette)
                         .on_press(State::reset_settings),
                 ),
-        );
-    if editor.review {
-        content = content.child(message(
-            "settings-draft-review",
-            "The timeline changed. Review these settings before applying your draft.",
-            palette,
-        ));
-    }
-    content
+        )
 }
 
 fn field(

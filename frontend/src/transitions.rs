@@ -4,8 +4,9 @@ use ave::model::{Clip, Project};
 use ave::rpc::TimelineEdit;
 use ave::transition::{Transition, TransitionKind};
 use rune::tok::{Theme, type_};
-use rune::{Align, El, ScrollSpec, TextEdit, col, row, text, text_input};
 use std::cell::RefCell;
+
+use rune::{Align, El, ScrollSpec, TextEdit, col, row, text, text_input};
 
 use crate::{State, button, button_content, message};
 
@@ -13,7 +14,7 @@ use crate::{State, button, button_content, message};
 pub(super) struct TransitionEditor {
     pub(super) adding: bool,
     selected: Option<u64>,
-    advanced: bool,
+    candidate_page: usize,
     candidates: RefCell<Option<CandidateCache>>,
     draft_valid: RefCell<Option<(String, TransitionKind, u64, bool)>>,
     draft: TransitionDraft,
@@ -93,7 +94,7 @@ impl TransitionEditor {
 
     fn reset(&mut self) {
         self.selected = None;
-        self.advanced = false;
+        self.candidate_page = 0;
         self.candidates.borrow_mut().take();
         self.draft_valid.borrow_mut().take();
         self.draft = TransitionDraft::default();
@@ -201,7 +202,7 @@ impl State {
         } else if let Some(kind) = self.transitions.draft.kind() {
             TimelineEdit::AddTransition { kind, duration_ms }
         } else {
-            self.notice = Some("Enter the clip IDs shown below.".into());
+            self.notice = Some("Choose an eligible clip or cut above.".into());
             return;
         };
         self.submit(edit);
@@ -350,19 +351,21 @@ fn form(project: &Project, state: &State, disabled: bool, palette: &Theme) -> El
     } else {
         "Add transition"
     };
+    let can_save = match selected {
+        Some(transition) => editor.draft.duration.text.trim().parse() != Ok(transition.duration_ms),
+        None => valid_draft(project, state, &editor.draft),
+    };
     let mut actions = row()
         .key("transition-actions")
+        .shrink_by(0.0)
+        .pt(5.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], palette.separator)
         .w_full()
         .gap(8.0)
         .justify_between()
         .child(
-            button(
-                "save-transition",
-                label,
-                disabled || (selected.is_none() && !valid_draft(project, state, &editor.draft)),
-                palette,
-            )
-            .on_press(State::save_transition),
+            button("save-transition", label, disabled || !can_save, palette)
+                .on_press(State::save_transition),
         );
     if selected.is_some() {
         actions = actions.child(
@@ -384,11 +387,13 @@ fn form(project: &Project, state: &State, disabled: bool, palette: &Theme) -> El
             .grow(0.0),
         );
     }
-    fields = fields.child(actions);
-    if selected.is_none() && editor.advanced {
-        fields = fields.child(clip_ids(&project.clips, palette));
-    }
-    fields
+    col()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .child(fields)
+        .child(actions)
 }
 
 type Candidate = (u64, Option<u64>, TransitionKind, String, String);
@@ -396,6 +401,8 @@ struct CandidateCache {
     revision: String,
     choice: Choice,
     duration: u64,
+    page: usize,
+    total: usize,
     items: Vec<Candidate>,
 }
 
@@ -427,6 +434,33 @@ fn clip_name(clip: &Clip) -> String {
         .into_owned()
 }
 
+fn candidate_page(
+    total: usize,
+    requested: usize,
+    limit: usize,
+) -> (usize, usize, std::ops::Range<usize>) {
+    let pages = total.div_ceil(limit).max(1);
+    let page = requested.min(pages - 1);
+    let start = page * limit;
+    (page, pages, start..(start + limit).min(total))
+}
+
+#[cfg(test)]
+mod candidate_page_tests {
+    use super::candidate_page;
+
+    #[test]
+    fn paging_includes_candidates_after_the_first_page_and_clamps() {
+        let (page, pages, bounds) = candidate_page(50, 1, 48);
+        assert_eq!((page, pages), (1, 2));
+        assert_eq!(bounds, 48..50);
+
+        let (page, pages, bounds) = candidate_page(50, 9, 48);
+        assert_eq!((page, pages), (1, 2));
+        assert_eq!(bounds, 48..50);
+    }
+}
+
 fn eligible_candidates(
     project: &Project,
     state: &State,
@@ -443,28 +477,41 @@ fn eligible_candidates(
         );
     };
     let rev = state.snapshot.as_ref().map_or("", |s| s.revision.as_str());
-    let cached = state
+    // Project normalization keeps clips in the backend's canonical track/start order.
+    let cached_total = state
         .transitions
         .candidates
         .borrow()
         .as_ref()
         .filter(|c| c.revision == rev && c.choice == draft.kind && c.duration == duration)
+        .map(|c| c.total);
+    let cuts = || {
+        project.clips.windows(2).filter(|pair| {
+            pair[0].track_id == pair[1].track_id
+                && pair[0].start_ms.checked_add(pair[0].duration_ms) == Some(pair[1].start_ms)
+        })
+    };
+    let total = cached_total.unwrap_or_else(|| match draft.kind {
+        Choice::CrossDissolve => cuts().count(),
+        Choice::FadeIn | Choice::FadeOut => project.clips.len(),
+    });
+    let (page, pages, bounds) = candidate_page(total, state.transitions.candidate_page, LIMIT);
+    let cached = state
+        .transitions
+        .candidates
+        .borrow()
+        .as_ref()
+        .filter(|c| {
+            c.revision == rev && c.choice == draft.kind && c.duration == duration && c.page == page
+        })
         .map(|c| c.items.clone());
-    let choices = if let Some(items) = cached {
-        items
+    let choices = if let Some(cached) = cached {
+        cached
     } else {
         let mut choices = Vec::new();
         match draft.kind {
             Choice::CrossDissolve => {
-                for pair in project
-                    .clips
-                    .windows(2)
-                    .filter(|p| {
-                        p[0].track_id == p[1].track_id
-                            && p[0].start_ms.checked_add(p[0].duration_ms) == Some(p[1].start_ms)
-                    })
-                    .take(LIMIT)
-                {
+                for pair in cuts().skip(bounds.start).take(bounds.len()) {
                     let (a, b) = (&pair[0], &pair[1]);
                     let kind = TransitionKind::CrossDissolve {
                         from_clip_id: a.id,
@@ -486,7 +533,7 @@ fn eligible_candidates(
                 }
             }
             Choice::FadeIn | Choice::FadeOut => {
-                for a in project.clips.iter().take(LIMIT) {
+                for a in &project.clips[bounds] {
                     let kind = if draft.kind == Choice::FadeIn {
                         TransitionKind::FadeIn { clip_id: a.id }
                     } else {
@@ -499,9 +546,10 @@ fn eligible_candidates(
                             kind,
                             clip_name(a),
                             format!(
-                                "{} · {:.3}s",
+                                "{} · {:.3}–{:.3}s",
                                 crate::importer::track_name(state, a.track_id),
-                                a.duration_ms as f64 / 1000.0
+                                a.start_ms as f64 / 1000.0,
+                                a.start_ms.saturating_add(a.duration_ms) as f64 / 1000.0,
                             ),
                         ));
                     }
@@ -512,6 +560,8 @@ fn eligible_candidates(
             revision: rev.to_owned(),
             choice: draft.kind,
             duration,
+            page,
+            total,
             items: choices.clone(),
         });
         choices
@@ -525,7 +575,7 @@ fn eligible_candidates(
     if choices.is_empty() {
         list = list.child(message(
             "candidate-empty",
-            "No eligible clip or cut at this duration. Change duration, or use manual IDs.",
+            "No eligible candidates on this page at this duration.",
             palette,
         ));
     }
@@ -573,14 +623,52 @@ fn eligible_candidates(
             }),
         );
     }
-    if project.clips.len() > LIMIT {
-        list = list.child(message(
-            "candidate-limit",
-            "Showing candidates from the first 48 matching items. Use manual IDs for later clips.",
-            palette,
-        ));
+    let mut content = col()
+        .key("transition-candidate-picker")
+        .w_full()
+        .gap(6.0)
+        .child(list);
+    if total > LIMIT {
+        content = content.child(
+            row()
+                .key("transition-candidate-pagination")
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(
+                    button(
+                        "transition-candidates-previous",
+                        "Previous",
+                        disabled || page == 0,
+                        palette,
+                    )
+                    .on_press(move |state: &mut State| {
+                        state.transitions.candidate_page = page.saturating_sub(1);
+                        state.transitions.draft.from = TextEdit::default();
+                        state.transitions.draft.to = TextEdit::default();
+                    }),
+                )
+                .child(
+                    text(format!("Page {} of {}", page + 1, total.div_ceil(LIMIT)))
+                        .font(type_::LABEL)
+                        .color(palette.text_secondary),
+                )
+                .child(
+                    button(
+                        "transition-candidates-next",
+                        "Next",
+                        disabled || page + 1 >= pages,
+                        palette,
+                    )
+                    .on_press(move |state: &mut State| {
+                        state.transitions.candidate_page = (page + 1).min(pages - 1);
+                        state.transitions.draft.from = TextEdit::default();
+                        state.transitions.draft.to = TextEdit::default();
+                    }),
+                ),
+        );
     }
-    list
+    content
 }
 
 fn new_fields(
@@ -600,14 +688,10 @@ fn new_fields(
         (Choice::FadeIn, "transition-fade-in", "Fade in"),
         (Choice::FadeOut, "transition-fade-out", "Fade out"),
     ] {
-        let selected = !disabled && draft.kind == kind;
+        let selected = draft.kind == kind;
         choices = choices.child(
             button(key, label, disabled, palette)
-                .label(if selected {
-                    format!("{label}, selected")
-                } else {
-                    label.into()
-                })
+                .checked(selected)
                 .px(8.0)
                 .grow(1.0)
                 .fill(if selected {
@@ -620,53 +704,22 @@ fn new_fields(
                         state.transitions.draft.kind = kind;
                         state.transitions.draft.from = TextEdit::default();
                         state.transitions.draft.to = TextEdit::default();
+                        state.transitions.candidate_page = 0;
                     }
                 }),
         );
     }
     let cross = draft.kind == Choice::CrossDissolve;
-    let mut clips = row()
-        .key("transition-clip-inputs")
-        .w_full()
-        .gap(8.0)
-        .child(field(
-            "transition-from-clip",
-            if cross { "Outgoing clip ID" } else { "Clip ID" },
-            &draft.from,
-            |draft| &mut draft.from,
-            disabled,
-            palette,
-        ));
-    if cross {
-        clips = clips.child(field(
-            "transition-to-clip",
-            "Incoming clip ID",
-            &draft.to,
-            |draft| &mut draft.to,
-            disabled,
-            palette,
-        ));
-    }
     let hint = if cross {
         "Choose adjacent clips on one track. Leave source media after the outgoing trim and before the incoming trim."
     } else {
         "Fades fit inside one clip. Video fades through black and audio through silence."
     };
-    let mut contents = col()
+    col()
         .key("new-transition-fields")
         .w_full()
         .gap(8.0)
         .child(choices)
-        .child(message("transition-rule", hint, palette))
-        .child(
-            text(if cross {
-                "Eligible cut candidates"
-            } else {
-                "Eligible clips"
-            })
-            .font(type_::SECTION)
-            .color(palette.text),
-        )
         .child(
             field(
                 "transition-duration",
@@ -678,28 +731,19 @@ fn new_fields(
             )
             .grow(0.0),
         )
+        .child(
+            text(if cross {
+                "Eligible cuts"
+            } else {
+                "Eligible clips"
+            })
+            .font(type_::SECTION)
+            .color(palette.text),
+        )
         .child(eligible_candidates(
             project, state, draft, disabled, palette,
         ))
-        .child(
-            button(
-                "transition-advanced",
-                if state.transitions.advanced {
-                    "Hide manual clip IDs"
-                } else {
-                    "Advanced: enter clip IDs ▸"
-                },
-                disabled,
-                palette,
-            )
-            .h(28.0)
-            .expanded(state.transitions.advanced)
-            .on_press(|s: &mut State| s.transitions.advanced = !s.transitions.advanced),
-        );
-    if state.transitions.advanced {
-        contents = contents.child(clips);
-    }
-    contents
+        .child(message("transition-rule", hint, palette))
 }
 
 fn field(
@@ -735,56 +779,6 @@ fn field(
                 .focus_ring(2.0, 2.0, palette.text_secondary)
                 .on_edit(move |state: &mut State| access(&mut state.transitions.draft)),
         )
-}
-
-fn clip_ids(clips: &[Clip], palette: &Theme) -> El {
-    if clips.is_empty() {
-        return message(
-            "transition-empty-clips",
-            "Add a clip to the timeline first.",
-            palette,
-        );
-    }
-    let mut section = col()
-        .key("transition-available-clips")
-        .w_full()
-        .gap(4.0)
-        .child(
-            text("Timeline clips")
-                .font(type_::LABEL)
-                .color(palette.text),
-        );
-    for clip in clips {
-        let name = clip
-            .path
-            .file_name()
-            .unwrap_or(clip.path.as_os_str())
-            .to_string_lossy();
-        section = section.child(
-            row()
-                .key(format!("transition-available-clip-{}", clip.id))
-                .w_full()
-                .gap(8.0)
-                .child(
-                    text(format!("#{} · Track {} · {name}", clip.id, clip.track_id))
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate_middle()
-                        .font(type_::LABEL)
-                        .color(palette.text_secondary),
-                )
-                .child(
-                    text(format!(
-                        "{}–{} ms",
-                        clip.start_ms,
-                        clip.start_ms.saturating_add(clip.duration_ms)
-                    ))
-                    .font(type_::LABEL)
-                    .color(palette.text_secondary),
-                ),
-        );
-    }
-    section
 }
 
 fn kind_name(kind: TransitionKind) -> &'static str {

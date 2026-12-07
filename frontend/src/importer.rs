@@ -364,6 +364,9 @@ impl State {
     pub(super) fn cancel_import(&mut self) {
         if !self.importer.committing && !self.media_dialog_open {
             self.importer.reset();
+            if let Some(snapshot) = &self.snapshot {
+                self.importer.sync_target(&snapshot.project);
+            }
         }
     }
     pub(super) fn stage_drop(&mut self, id: u64, paths: &[PathBuf]) {
@@ -610,7 +613,7 @@ pub(super) fn overlay(state: &State, width: f32, height: f32, p: &Theme) -> El {
         .child(
             button(
                 "import-target",
-                &format!("To {} ▾", track_name(state, imp.target())),
+                &format!("{} ▾", track_name(state, imp.target())),
                 blocked,
                 p,
             )
@@ -1128,34 +1131,12 @@ pub(super) fn overlay(state: &State, width: f32, height: f32, p: &Theme) -> El {
         .fill(crate::appearance::sheet(p))
         .border(1.0, p.card_border)
         .child(
-            row()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .child(
-                    text("Add media")
-                        .font(tok::TextStyle::new(
-                            if width >= 1400.0 { 27.0 } else { 23.0 },
-                            650.0,
-                        ))
-                        .color(p.text),
-                )
-                .child(
-                    button(
-                        "close-import",
-                        "×",
-                        imp.committing || state.media_dialog_open,
-                        p,
-                    )
-                    .h(28.0)
-                    .label("Close add media")
-                    .on_press(State::cancel_import),
-                ),
-        )
-        .child(
-            text("Local source files stay where they are.")
-                .font(type_::BODY)
-                .color(p.text_secondary),
+            text("Add media")
+                .font(tok::TextStyle::new(
+                    if width >= 1400.0 { 27.0 } else { 23.0 },
+                    650.0,
+                ))
+                .color(p.text),
         )
         .child(target)
         .child(tabs)
@@ -1257,6 +1238,44 @@ mod tests {
         rt.state.cancel_import();
         rt.frame(0.016);
         assert!(!rt.state.importer.open);
+        drop(rt);
+        drop(editor);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cancelled_import_revalidates_removed_destination_for_next_add_media() {
+        let (mut state, root, editor) = fixture();
+        state.open_import(2);
+        assert_eq!(state.importer.target(), 2);
+        let mut rt = Runtime::new(
+            state,
+            crate::workspace::view,
+            (1200.0, 760.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+
+        // Simulate another client removing Audio 2 while this sheet remains open.
+        rt.update(|state, _| {
+            let snapshot = state.snapshot.as_mut().unwrap();
+            snapshot.project.tracks.retain(|track| track.id != 2);
+            snapshot.revision = "test-2".into();
+            state.importer.sync_target(&snapshot.project);
+        });
+        assert_eq!(
+            rt.state.importer.target(),
+            2,
+            "keep staged choice until close"
+        );
+        click(&mut rt, "cancel-import");
+        assert!(!rt.state.importer.open);
+        assert_eq!(rt.state.importer.target(), 1);
+
+        click(&mut rt, "import-media");
+        assert!(rt.state.importer.open);
+        assert_eq!(rt.state.importer.target(), 1);
+        assert!(rt.state.import_current());
         drop(rt);
         drop(editor);
         std::fs::remove_dir_all(root).unwrap();

@@ -14,6 +14,30 @@ enum Action {
 }
 
 impl State {
+    pub(super) fn document_shortcut(&mut self, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
+        if !key.mods.cmd
+            || key.mods.alt
+            || (cfg!(target_os = "macos") && key.mods.ctrl)
+            || (!cfg!(target_os = "macos") && key.mods.logo)
+            || self.importer.open
+        {
+            return false;
+        }
+        let action = if !key.mods.shift && key.is_command('o') {
+            Action::Open
+        } else if !key.mods.shift && key.is_command('n') {
+            Action::New
+        } else if key.mods.shift && key.is_command('s') && self.snapshot.is_some() {
+            Action::SaveAs
+        } else {
+            return false;
+        };
+        if !tx.key_repeat() {
+            self.pick_document(action, tx);
+        }
+        true
+    }
+
     fn document_action(&mut self, action: Action) {
         let path = PathBuf::from(&self.document_path.text);
         self.document_action_path(action, path);
@@ -151,6 +175,9 @@ impl State {
                 Ok(None) => {}
                 Err(error) => {
                     state.document_advanced = true;
+                    if state.snapshot.is_some() {
+                        state.show_panel(crate::EditorPanel::Project);
+                    }
                     state.notice = Some(format!(
                         "File picker unavailable: {error}. Enter the absolute path below."
                     ))
@@ -210,16 +237,20 @@ pub(super) fn view(state: &State, palette: &Theme) -> El {
                         blocked,
                         palette,
                     )
+                    .help("New project (Cmd/Ctrl+N)")
                     .on_press_tx(|state: &mut State, tx| state.pick_document(Action::New, tx)),
                 )
                 .child(
                     button("project-pick-open", "Open project…", blocked, palette)
+                        .help("Open project (Cmd/Ctrl+O)")
                         .on_press_tx(|state: &mut State, tx| state.pick_document(Action::Open, tx)),
                 )
                 .child(if state.snapshot.is_some() {
-                    button("project-pick-save-as", "Save As…", save_blocked, palette).on_press_tx(
-                        |state: &mut State, tx| state.pick_document(Action::SaveAs, tx),
-                    )
+                    button("project-pick-save-as", "Save As…", save_blocked, palette)
+                        .help("Save As (Cmd/Ctrl+Shift+S)")
+                        .on_press_tx(|state: &mut State, tx| {
+                            state.pick_document(Action::SaveAs, tx)
+                        })
                 } else {
                     rune::el()
                 }),

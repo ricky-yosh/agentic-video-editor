@@ -77,9 +77,8 @@ impl State {
 
 pub(super) fn toolbar(state: &State, palette: &Theme, width: f32) -> El {
     let disabled = state.busy || state.refresh_required;
-    let compact = width < 850.0;
-    let track_id = state.importer.target();
-    let import_label = "Add media…";
+    let destination = crate::importer::track_name(state, state.importer.target());
+    let import_label = format!("Add media to {destination}…");
     row()
         .key("tracks-toolbar")
         .w_full()
@@ -94,7 +93,7 @@ pub(super) fn toolbar(state: &State, palette: &Theme, width: f32) -> El {
                 .gap(4.0)
                 .items_center()
                 .child(
-                    text(if compact { "Zoom" } else { "Timeline" })
+                    text("Timeline")
                         .role("heading")
                         .font(type_::SECTION)
                         .color(palette.text),
@@ -156,7 +155,7 @@ pub(super) fn toolbar(state: &State, palette: &Theme, width: f32) -> El {
                 .child(
                     crate::importer::add_button(
                         "import-media",
-                        import_label,
+                        &import_label,
                         disabled
                             || state.media_dialog_open
                             || state.document_dialog_open
@@ -165,55 +164,30 @@ pub(super) fn toolbar(state: &State, palette: &Theme, width: f32) -> El {
                     )
                     .h(28.0)
                     .px(8.0)
-                    .help(format!(
-                        "Append a local file to track {}",
-                        state.importer.target()
-                    ))
+                    .help("Choose files and review the destination before appending")
                     .on_press_tx(State::import_media),
                 )
                 .child(
-                    button(
-                        "toolbar-import-target",
-                        &format!("To {} ▾", crate::importer::track_name(state, track_id)),
-                        disabled,
-                        palette,
-                    )
-                    .h(28.0)
-                    .px(8.0)
-                    .label("Choose import destination")
-                    .on_press(move |s: &mut State| s.open_import(track_id)),
+                    button("add-video-track", "+ Video track", disabled, palette)
+                        .h(28.0)
+                        .px(8.0)
+                        .label("Add video track")
+                        .on_press(|state: &mut State| {
+                            state.submit(TimelineEdit::AddTrack {
+                                kind: TrackKind::Video,
+                            })
+                        }),
                 )
                 .child(
-                    button(
-                        "add-video-track",
-                        if compact { "+ Video" } else { "+ Video track" },
-                        disabled,
-                        palette,
-                    )
-                    .h(28.0)
-                    .px(8.0)
-                    .label("Add video track")
-                    .on_press(|state: &mut State| {
-                        state.submit(TimelineEdit::AddTrack {
-                            kind: TrackKind::Video,
-                        })
-                    }),
-                )
-                .child(
-                    button(
-                        "add-audio-track",
-                        if compact { "+ Audio" } else { "+ Audio track" },
-                        disabled,
-                        palette,
-                    )
-                    .h(28.0)
-                    .px(8.0)
-                    .label("Add audio track")
-                    .on_press(|state: &mut State| {
-                        state.submit(TimelineEdit::AddTrack {
-                            kind: TrackKind::Audio,
-                        })
-                    }),
+                    button("add-audio-track", "+ Audio track", disabled, palette)
+                        .h(28.0)
+                        .px(8.0)
+                        .label("Add audio track")
+                        .on_press(|state: &mut State| {
+                            state.submit(TimelineEdit::AddTrack {
+                                kind: TrackKind::Audio,
+                            })
+                        }),
                 ),
         )
 }
@@ -529,15 +503,37 @@ pub(super) fn clip_controls(clip: &Clip, project: &Project, state: &State, palet
         .gap(6.0)
         .child(
             row()
+                .key("clip-gain-controls")
                 .w_full()
                 .items_center()
                 .gap(4.0)
                 .child(
-                    text(format!("Gain {}%", clip.gain_percent))
-                        .grow(1.0)
+                    text("Gain")
                         .font(type_::LABEL)
-                        .color(palette.text),
+                        .color(palette.text_secondary),
                 )
+                .child(
+                    text_input(&state.clip_gain, type_::BODY)
+                        .single_line()
+                        .key("clip-gain-percent")
+                        .label("Clip gain in percent, 0 to 200")
+                        .help("Enter a whole percent from 0 to 200. Return applies; Escape restores the saved value.")
+                        .w(52.0)
+                        .h(30.0)
+                        .px(6.0)
+                        .align_y(Align::Center)
+                        .radius(6.0)
+                        .fill(palette.bg)
+                        .border(1.0, palette.card_border)
+                        .color(palette.text)
+                        .caret(palette.text, palette.text.alpha(0.25))
+                        .disabled(disabled)
+                        .read_only(disabled)
+                        .on_edit(|state: &mut State| &mut state.clip_gain)
+                        .on_submit(|state: &mut State, _| state.commit_clip_gain())
+                        .on_escape(|state: &mut State, _| state.cancel_clip_gain()),
+                )
+                .child(text("%").font(type_::LABEL).color(palette.text_secondary))
                 .child(
                     button(
                         "gain-down",
@@ -545,15 +541,12 @@ pub(super) fn clip_controls(clip: &Clip, project: &Project, state: &State, palet
                         disabled || clip.gain_percent == 0,
                         palette,
                     )
+                    .px(7.0)
                     .on_press({
                         let clip_id = clip.id;
                         let gain_percent = clip.gain_percent.saturating_sub(10);
                         move |state: &mut State| {
-                            state.submit(TimelineEdit::SetClipAudio {
-                                clip_id,
-                                gain_percent: Some(gain_percent),
-                                muted: None,
-                            })
+                            state.set_clip_gain(clip_id, gain_percent)
                         }
                     }),
                 )
@@ -564,15 +557,12 @@ pub(super) fn clip_controls(clip: &Clip, project: &Project, state: &State, palet
                         disabled || clip.gain_percent == 100,
                         palette,
                     )
+                    .px(7.0)
                     .help("Reset gain to 100%")
                     .on_press({
                         let clip_id = clip.id;
                         move |state: &mut State| {
-                            state.submit(TimelineEdit::SetClipAudio {
-                                clip_id,
-                                gain_percent: Some(100),
-                                muted: None,
-                            })
+                                state.set_clip_gain(clip_id, 100)
                         }
                     }),
                 )
@@ -583,15 +573,12 @@ pub(super) fn clip_controls(clip: &Clip, project: &Project, state: &State, palet
                         disabled || clip.gain_percent == 200,
                         palette,
                     )
+                    .px(7.0)
                     .on_press({
                         let clip_id = clip.id;
                         let gain_percent = (clip.gain_percent + 10).min(200);
                         move |state: &mut State| {
-                            state.submit(TimelineEdit::SetClipAudio {
-                                clip_id,
-                                gain_percent: Some(gain_percent),
-                                muted: None,
-                            })
+                            state.set_clip_gain(clip_id, gain_percent)
                         }
                     }),
                 ),
@@ -693,9 +680,16 @@ pub(super) fn clip_controls(clip: &Clip, project: &Project, state: &State, palet
                 )),
         )
         .child(
-            button("apply-trim", "Apply trim", disabled, palette)
-                .w_full()
-                .on_press(State::apply_trim),
+            button(
+                "apply-trim",
+                "Apply trim",
+                disabled
+                    || (state.source_in.text.trim().parse::<u64>() == Ok(clip.source_in_ms)
+                        && state.source_out.text.trim().parse::<u64>() == Ok(clip.source_out_ms)),
+                palette,
+            )
+            .w_full()
+            .on_press(State::apply_trim),
         )
         .child(
             text("Playhead edits · no ripple")
@@ -797,21 +791,21 @@ pub(super) fn clip_controls(clip: &Clip, project: &Project, state: &State, palet
                     }),
                 );
             }
-            col().w_full().gap(5.0).child(choices).child(number_field(
-                "target-track",
-                "Advanced track ID",
-                &state.target_track,
-                |s| &mut s.target_track,
-                disabled,
-                palette,
-            ))
+            col().w_full().gap(5.0).child(choices)
         } else {
             rune::el()
         })
         .child(
-            button("apply-placement", "Move clip", disabled, palette)
-                .w_full()
-                .on_press(State::apply_placement),
+            button(
+                "apply-placement",
+                "Move clip",
+                disabled
+                    || (state.target_track.text.trim().parse::<u64>() == Ok(clip.track_id)
+                        && state.timeline_start.text.trim().parse::<u64>() == Ok(clip.start_ms)),
+                palette,
+            )
+            .w_full()
+            .on_press(State::apply_placement),
         );
     if project
         .tracks
@@ -1015,7 +1009,7 @@ mod tests {
     use super::*;
     use ave::model::Editor;
     use ave::rpc::TimelineSnapshot;
-    use rune::{Cx, Env, Runtime};
+    use rune::{Cx, Env, Key, KeyEvent, Mods, Runtime};
 
     #[test]
     fn empty_audio_track_can_open_its_own_import_staging() {
@@ -1125,6 +1119,34 @@ mod tests {
         let mut rt = Runtime::new(state, view, (320.0, 640.0), Env::new(true, 1.0));
         rt.frame(0.0);
         assert!(rt.find("gain-up").is_some(), "audio clips open on Audio");
+        assert!(rt.find("clip-gain-percent").is_some());
+        rt.update(|state, tx| {
+            state.clip_gain = TextEdit::new("201");
+            tx.focus("clip-gain-percent", false);
+        });
+        rt.frame(0.008);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+        assert!(
+            rt.state
+                .notice
+                .as_deref()
+                .is_some_and(|note| note.contains("0 and 200"))
+        );
+        assert!(!rt.state.busy, "out-of-range gain is not submitted");
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.024);
+        assert_eq!(rt.state.clip_gain.text, "100", "Escape restores saved gain");
+        assert!(
+            rt.state.notice.is_none(),
+            "Escape clears the gain validation notice"
+        );
         assert!(rt.find("audio-fade-Fade in").is_some());
         let (x, y) = rt.find("clip-mode-timing").unwrap();
         rt.pointer_down(x, y);
@@ -1135,6 +1157,14 @@ mod tests {
             Some(ClipInspectorMode::Timing)
         );
         assert!(rt.find("source-in").is_some());
+        assert!(rt.find("apply-trim").is_some());
+        assert!(rt.find("target-track").is_none());
+        let (x, y) = rt.find("placement-target").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.064);
+        assert!(rt.find("placement-track-options").is_some());
+        assert!(rt.find("target-track").is_none());
         assert!(rt.find("relink-media").is_some());
 
         let (x, y) = rt.find("clip-mode-audio").expect("audio mode is visible");
@@ -1160,6 +1190,71 @@ mod tests {
         rt.frame(0.064);
         assert!(rt.state.busy, "gain click submits an edit");
 
+        drop(rt);
+        drop(editor);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn exact_gain_entry_submits_on_return() {
+        let root = std::env::temp_dir().join(format!(
+            "ave-exact-gain-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("project.ave.json");
+        let mut editor = Editor::default();
+        let mut project = editor.create(&path).unwrap();
+        project.clips.push(Clip {
+            id: 1,
+            track_id: 1,
+            path: root.join("source.mp4"),
+            start_ms: 0,
+            duration_ms: 1_000,
+            source_in_ms: 0,
+            source_out_ms: 1_000,
+            media_duration_ms: 1_000,
+            gain_percent: 100,
+            muted: false,
+        });
+        let mut state = State::new();
+        state.client = ave::rpc::Client::new(root.join("unused.sock"));
+        state.selected = Some(1);
+        state.clip_inspector_mode = Some(ClipInspectorMode::Audio);
+        state.clip_gain = TextEdit::new("73");
+        state.snapshot = Some(TimelineSnapshot {
+            project,
+            path: Some(path),
+            document_id: Some("test-document".into()),
+            revision: "test-1".into(),
+            can_undo: false,
+            can_redo: false,
+        });
+        fn view(state: &State, _: &mut Cx<State>) -> El {
+            let project = &state.snapshot.as_ref().unwrap().project;
+            clip_controls(&project.clips[0], project, state, &rune::tok::theme(true))
+        }
+        let mut rt = Runtime::new(state, view, (264.0, 640.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let gain_row = rt.presented("clip-gain-controls").unwrap().0;
+        let gain_up = rt.presented("gain-up").unwrap().0;
+        assert!(
+            gain_up[0] + gain_up[2] <= gain_row[0] + gain_row[2],
+            "gain controls fit their row: row={gain_row:?}, button={gain_up:?}"
+        );
+        rt.update(|_, tx| tx.focus("clip-gain-percent", false));
+        rt.frame(0.016);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.032);
+        assert!(rt.state.busy, "Return submits the exact gain edit");
+        assert_eq!(rt.state.clip_gain.text, "73");
         drop(rt);
         drop(editor);
         std::fs::remove_dir_all(root).unwrap();

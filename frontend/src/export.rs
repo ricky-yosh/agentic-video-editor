@@ -21,6 +21,7 @@ pub(super) struct Export {
     path: Option<PathBuf>,
     source: Option<PathBuf>,
     destination_entry: TextEdit,
+    destination_advanced: bool,
     revision: Option<String>,
     phase: Phase,
     next_check: Option<Instant>,
@@ -207,6 +208,13 @@ impl Export {
 }
 
 impl State {
+    fn export_picker_failed(&mut self, error: impl std::fmt::Display) {
+        self.export.destination_advanced = true;
+        self.notice = Some(format!(
+            "File picker unavailable: {error}. Enter the absolute MP4 path below or use the AVE CLI export command."
+        ));
+    }
+
     fn pick_export(&mut self, tx: &mut Tx) {
         if self.busy
             || self.refresh_required
@@ -249,7 +257,7 @@ impl State {
                         }
                     }
                     Ok(None) => {}
-                    Err(error) => state.notice = Some(format!("File picker unavailable: {error}. Enter the absolute MP4 path below or use the AVE CLI export command.")),
+                    Err(error) => state.export_picker_failed(error),
                 }
             });
     }
@@ -285,6 +293,22 @@ impl State {
     }
 }
 
+fn output_label(state: JobState) -> &'static str {
+    if state == JobState::Succeeded {
+        "Saved to"
+    } else {
+        "Output"
+    }
+}
+
+fn destination_label(phase: &Phase) -> &'static str {
+    if matches!(phase, Phase::Starting | Phase::Running | Phase::Cancelling) {
+        "Pending"
+    } else {
+        "Destination"
+    }
+}
+
 pub(super) fn view(state: &State, palette: &Theme) -> El {
     let export = &state.export;
     let blocked = !export.can_start()
@@ -308,13 +332,10 @@ pub(super) fn view(state: &State, palette: &Theme) -> El {
         row()
             .gap(8.0)
             .child(
-                crate::importer::add_button(
-                    "start-export",
-                    "Choose destination…",
-                    blocked,
-                    palette,
-                )
-                .on_press_tx(State::pick_export),
+                crate::importer::add_button("start-export", "Export…", blocked, palette)
+                    .label("Choose a destination and start exporting")
+                    .help("Choose an MP4 destination and start the export")
+                    .on_press_tx(State::pick_export),
             )
             .child(if export.phase == Phase::Running {
                 button("cancel-export", "Cancel export", false, palette)
@@ -362,7 +383,7 @@ pub(super) fn view(state: &State, palette: &Theme) -> El {
                 .gap(8.0)
                 .items_center()
                 .child(
-                    text(format!("Saved to {}", output.display()))
+                    text(format!("{} {}", output_label(job.state), output.display()))
                         .key("export-output")
                         .grow(1.0)
                         .min_w(0.0)
@@ -413,7 +434,7 @@ pub(super) fn view(state: &State, palette: &Theme) -> El {
     {
         panel = panel.child(message(
             "export-destination",
-            &path.display().to_string(),
+            &format!("{}: {}", destination_label(&export.phase), path.display()),
             palette,
         ));
     }
@@ -432,39 +453,58 @@ pub(super) fn view(state: &State, palette: &Theme) -> El {
         ));
     }
     panel = panel.child(message("export-description", "Uses the saved timeline snapshot. Existing files are never overwritten. Keep AVE running until completion.", palette));
-    panel = panel
-        .child(
-            text("Or enter an absolute MP4 destination")
-                .font(type_::LABEL)
-                .color(palette.text_secondary),
+    panel = panel.child(
+        button(
+            "export-path-disclosure",
+            if export.destination_advanced {
+                "Hide manual path ▾"
+            } else {
+                "Enter path manually ▸"
+            },
+            blocked,
+            palette,
         )
-        .child(
-            row()
-                .gap(6.0)
-                .child(
-                    text_input(&export.destination_entry, type_::BODY)
-                        .key("export-path")
-                        .label("Export destination path")
-                        .single_line()
-                        .h(36.0)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .px(10.0)
-                        .radius(6.0)
-                        .fill(palette.bg)
-                        .border(1.0, palette.card_border)
-                        .color(palette.text)
-                        .caret(palette.text, palette.text.alpha(0.25))
-                        .focus_ring(2.0, 2.0, palette.text_secondary)
-                        .disabled(blocked)
-                        .read_only(blocked)
-                        .on_edit(|state: &mut State| &mut state.export.destination_entry),
-                )
-                .child(
-                    button("export-at-path", "Export path", blocked, palette)
-                        .on_press(State::export_at_path),
-                ),
-        );
+        .h(30.0)
+        .expanded(export.destination_advanced)
+        .on_press(|state: &mut State| {
+            state.export.destination_advanced = !state.export.destination_advanced
+        }),
+    );
+    if export.destination_advanced {
+        panel = panel
+            .child(
+                text("Or enter an absolute MP4 destination")
+                    .font(type_::LABEL)
+                    .color(palette.text_secondary),
+            )
+            .child(
+                row()
+                    .gap(6.0)
+                    .child(
+                        text_input(&export.destination_entry, type_::BODY)
+                            .key("export-path")
+                            .label("Export destination path")
+                            .single_line()
+                            .h(36.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .px(10.0)
+                            .radius(6.0)
+                            .fill(palette.bg)
+                            .border(1.0, palette.card_border)
+                            .color(palette.text)
+                            .caret(palette.text, palette.text.alpha(0.25))
+                            .focus_ring(2.0, 2.0, palette.text_secondary)
+                            .disabled(blocked)
+                            .read_only(blocked)
+                            .on_edit(|state: &mut State| &mut state.export.destination_entry),
+                    )
+                    .child(
+                        button("export-at-path", "Export path", blocked, palette)
+                            .on_press(State::export_at_path),
+                    ),
+            );
+    }
     panel
 }
 
@@ -483,6 +523,36 @@ mod tests {
             output: None,
             error: None,
         }
+    }
+
+    #[test]
+    fn picker_error_opens_manual_path_and_job_paths_use_state_accurate_labels() {
+        use rune::{Cx, Env, Runtime};
+        let mut state = State::new();
+        state.export_picker_failed("native picker unavailable");
+        assert!(state.export.destination_advanced);
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap()
+                .contains("picker unavailable")
+        );
+
+        let mut rt = Runtime::new(
+            state,
+            |state: &State, _: &mut Cx<State>| super::view(state, &rune::tok::theme(true)),
+            (600.0, 500.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("export-path").is_some());
+
+        assert_eq!(destination_label(&Phase::Starting), "Pending");
+        assert_eq!(destination_label(&Phase::Running), "Pending");
+        assert_eq!(destination_label(&Phase::Terminal), "Destination");
+        assert_eq!(output_label(JobState::Succeeded), "Saved to");
+        assert_eq!(output_label(JobState::Failed), "Output");
     }
 
     #[test]

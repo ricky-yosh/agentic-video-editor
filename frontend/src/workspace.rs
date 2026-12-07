@@ -13,6 +13,8 @@ const WIDE_WORKSPACE: f32 = 850.0;
 pub(super) const HEADER_HEIGHT: f32 = 48.0;
 
 pub(super) fn view(state: &State, cx: &mut Cx<State>) -> El {
+    #[cfg(not(target_os = "macos"))]
+    cx.press_on_return();
     let palette = crate::appearance::palette(cx.system_dark());
     let (width, height) = cx.window_size();
     if state.snapshot.is_none()
@@ -57,7 +59,14 @@ pub(super) fn view(state: &State, cx: &mut Cx<State>) -> El {
         } else {
             340.0
         };
-        natural.max(target).clamp(150.0, max)
+        // At minimum height an empty lane area can crowd the inspector's actions
+        // out of view. Reserve room for the upper pane before adding spare lanes.
+        let preferred = if inspector_open {
+            target.min((height - HEADER_HEIGHT - 26.0 - 320.0).max(0.0))
+        } else {
+            target
+        };
+        natural.max(preferred).clamp(150.0, max)
     });
     let viewer_width = (width - editor_width).max(0.0);
     let mut upper = row().key("cut-upper").w_full().grow(1.0).min_h(0.0).child(
@@ -106,6 +115,7 @@ pub(super) fn view(state: &State, cx: &mut Cx<State>) -> El {
 
     let mut body = col()
         .key("cut-workspace")
+        .key_layer(State::document_shortcut)
         .on_key(State::undo_redo_shortcut)
         .w_full()
         .h_full()
@@ -177,6 +187,7 @@ fn welcome(state: &State, titlebar_inset: f32, width: f32, palette: &Theme) -> E
     center = center.child(documents::view(state, palette));
     col()
         .key("welcome-workspace")
+        .key_layer(State::document_shortcut)
         .on_drop_files(|_: &mut State, _, _| {})
         .accepts_files(|_| false)
         .on_drop_rejected(|s: &mut State, _, _| {
@@ -253,7 +264,7 @@ fn header(
         .child(
             nav(
                 "toggle-transitions",
-                if compact { "FX" } else { "Transitions" },
+                "Transitions",
                 EditorPanel::Transitions,
             )
             .label("Transitions")
@@ -295,18 +306,6 @@ fn header(
             .label("Redo timeline edit")
             .help("Redo the last undone timeline edit (Cmd/Ctrl+Shift+Z)")
             .on_press(|state: &mut State| state.submit(TimelineEdit::Redo)),
-        )
-        .child(
-            button(
-                "refresh",
-                if compact { "↻" } else { "Refresh" },
-                state.busy,
-                palette,
-            )
-            .h(30.0)
-            .px(9.0)
-            .label("Refresh timeline")
-            .on_press(State::refresh),
         );
     if width >= 1400.0 {
         header.child(navigation).child(actions).child(
@@ -440,14 +439,13 @@ fn inspector(state: &State, width: f32, palette: &Theme) -> El {
                 .child(content),
         )
         .child(
-            if matches!(state.panel, EditorPanel::Titles)
-                || (state.panel == EditorPanel::Clip
-                    && state.selected_clip().is_some_and(|clip| {
-                        state.snapshot.as_ref().is_some_and(|snapshot| {
-                            tracks::effective_clip_inspector_mode(clip, &snapshot.project, state)
-                                == tracks::ClipInspectorMode::Timing
-                        })
-                    }))
+            if state.panel == EditorPanel::Clip
+                && state.selected_clip().is_some_and(|clip| {
+                    state.snapshot.as_ref().is_some_and(|snapshot| {
+                        tracks::effective_clip_inspector_mode(clip, &snapshot.project, state)
+                            == tracks::ClipInspectorMode::Timing
+                    })
+                })
             {
                 text("Scroll for more controls ↓")
                     .w_full()
@@ -459,6 +457,12 @@ fn inspector(state: &State, width: f32, palette: &Theme) -> El {
                 el()
             },
         )
+}
+
+fn refresh_button(state: &State, palette: &Theme) -> El {
+    button("refresh", "Refresh timeline", state.busy, palette)
+        .h(24.0)
+        .on_press(State::refresh)
 }
 
 fn activity_view(state: &State, palette: &Theme) -> El {
@@ -476,6 +480,9 @@ fn activity_view(state: &State, palette: &Theme) -> El {
                 .font(type_::SECTION)
                 .color(palette.text_secondary),
         );
+    if !state.refresh_required {
+        list = list.child(refresh_button(state, palette));
+    }
     if state.activity.is_empty() {
         list = list.child(message(
             "activity-empty",
@@ -547,13 +554,15 @@ fn footer(state: &State, palette: &Theme) -> El {
             .font(type_::LABEL)
             .color(palette.text_secondary),
         )
-        .child(
+        .child(if state.refresh_required && state.snapshot.is_some() {
+            refresh_button(state, palette)
+        } else {
             text(status)
                 .key("timeline-gesture-feedback")
                 .truncate()
                 .font(type_::LABEL)
-                .color(palette.text_secondary),
-        )
+                .color(palette.text_secondary)
+        })
 }
 
 /// Describe the net change between observations, even when several agent edits
@@ -677,12 +686,12 @@ mod tests {
         let mut rt = Runtime::new(state, view, (620.0, 480.0), Env::new(true, 1.0));
         rt.frame(0.0);
         for key in [
-            "refresh",
             "toggle-project",
             "toggle-settings",
             "toggle-transitions",
             "import-media",
-            "toolbar-import-target",
+            "add-video-track",
+            "add-audio-track",
         ] {
             let (bounds, _) = rt.presented(key).unwrap_or_else(|| panic!("missing {key}"));
             assert!(
@@ -693,6 +702,29 @@ mod tests {
         drop(rt);
         drop(editor);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn document_shortcuts_work_on_arrival_and_cancel_without_editing() {
+        let mut rt = Runtime::new(State::new(), view, (620.0, 480.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        for (key, dialog) in [
+            ('o', rune::FileDialogKind::Open),
+            ('n', rune::FileDialogKind::Save),
+        ] {
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Command(key),
+                mods: rune::Mods {
+                    cmd: true,
+                    ..Default::default()
+                },
+            });
+            rt.frame(0.016);
+            assert_eq!(rt.file_dialog().map(|request| request.0), Some(dialog));
+            rt.resolve_file_dialog(None).unwrap();
+            rt.frame(0.032);
+            assert!(!rt.state.busy);
+        }
     }
 
     #[test]
