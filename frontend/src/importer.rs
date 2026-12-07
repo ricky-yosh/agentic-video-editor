@@ -610,7 +610,7 @@ pub(super) fn overlay(state: &State, width: f32, height: f32, p: &Theme) -> El {
         .child(
             button(
                 "import-target",
-                &format!("To {} ▾", track_name(state, imp.target())),
+                &format!("{} ▾", track_name(state, imp.target())),
                 blocked,
                 p,
             )
@@ -1128,34 +1128,12 @@ pub(super) fn overlay(state: &State, width: f32, height: f32, p: &Theme) -> El {
         .fill(crate::appearance::sheet(p))
         .border(1.0, p.card_border)
         .child(
-            row()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .child(
-                    text("Add media")
-                        .font(tok::TextStyle::new(
-                            if width >= 1400.0 { 27.0 } else { 23.0 },
-                            650.0,
-                        ))
-                        .color(p.text),
-                )
-                .child(
-                    button(
-                        "close-import",
-                        "×",
-                        imp.committing || state.media_dialog_open,
-                        p,
-                    )
-                    .h(28.0)
-                    .label("Close add media")
-                    .on_press(State::cancel_import),
-                ),
-        )
-        .child(
-            text("Local source files stay where they are.")
-                .font(type_::BODY)
-                .color(p.text_secondary),
+            text("Add media")
+                .font(tok::TextStyle::new(
+                    if width >= 1400.0 { 27.0 } else { 23.0 },
+                    650.0,
+                ))
+                .color(p.text),
         )
         .child(target)
         .child(tabs)

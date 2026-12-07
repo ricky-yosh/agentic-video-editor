@@ -682,7 +682,8 @@ mod tests {
             "toggle-settings",
             "toggle-transitions",
             "import-media",
-            "toolbar-import-target",
+            "add-video-track",
+            "add-audio-track",
         ] {
             let (bounds, _) = rt.presented(key).unwrap_or_else(|| panic!("missing {key}"));
             assert!(

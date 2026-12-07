@@ -430,7 +430,8 @@ impl State {
             self.target_track.text.trim().parse(),
             self.timeline_start.text.trim().parse(),
         ) else {
-            self.notice = Some("Enter a track ID and a start time in whole milliseconds.".into());
+            self.notice =
+                Some("Choose a track and enter a start time in whole milliseconds.".into());
             return;
         };
         self.submit(TimelineEdit::MoveClip {

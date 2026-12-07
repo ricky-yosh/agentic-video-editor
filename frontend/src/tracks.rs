@@ -78,8 +78,8 @@ impl State {
 pub(super) fn toolbar(state: &State, palette: &Theme, width: f32) -> El {
     let disabled = state.busy || state.refresh_required;
     let compact = width < 850.0;
-    let track_id = state.importer.target();
-    let import_label = "Add media…";
+    let destination = crate::importer::track_name(state, state.importer.target());
+    let import_label = format!("Add media to {destination}…");
     row()
         .key("tracks-toolbar")
         .w_full()
@@ -156,7 +156,7 @@ pub(super) fn toolbar(state: &State, palette: &Theme, width: f32) -> El {
                 .child(
                     crate::importer::add_button(
                         "import-media",
-                        import_label,
+                        &import_label,
                         disabled
                             || state.media_dialog_open
                             || state.document_dialog_open
@@ -165,23 +165,8 @@ pub(super) fn toolbar(state: &State, palette: &Theme, width: f32) -> El {
                     )
                     .h(28.0)
                     .px(8.0)
-                    .help(format!(
-                        "Append a local file to track {}",
-                        state.importer.target()
-                    ))
+                    .help("Choose files and review the destination before appending")
                     .on_press_tx(State::import_media),
-                )
-                .child(
-                    button(
-                        "toolbar-import-target",
-                        &format!("To {} ▾", crate::importer::track_name(state, track_id)),
-                        disabled,
-                        palette,
-                    )
-                    .h(28.0)
-                    .px(8.0)
-                    .label("Choose import destination")
-                    .on_press(move |s: &mut State| s.open_import(track_id)),
                 )
                 .child(
                     button(
@@ -693,9 +678,16 @@ pub(super) fn clip_controls(clip: &Clip, project: &Project, state: &State, palet
                 )),
         )
         .child(
-            button("apply-trim", "Apply trim", disabled, palette)
-                .w_full()
-                .on_press(State::apply_trim),
+            button(
+                "apply-trim",
+                "Apply trim",
+                disabled
+                    || (state.source_in.text.trim().parse::<u64>() == Ok(clip.source_in_ms)
+                        && state.source_out.text.trim().parse::<u64>() == Ok(clip.source_out_ms)),
+                palette,
+            )
+            .w_full()
+            .on_press(State::apply_trim),
         )
         .child(
             text("Playhead edits · no ripple")
@@ -797,21 +789,21 @@ pub(super) fn clip_controls(clip: &Clip, project: &Project, state: &State, palet
                     }),
                 );
             }
-            col().w_full().gap(5.0).child(choices).child(number_field(
-                "target-track",
-                "Advanced track ID",
-                &state.target_track,
-                |s| &mut s.target_track,
-                disabled,
-                palette,
-            ))
+            col().w_full().gap(5.0).child(choices)
         } else {
             rune::el()
         })
         .child(
-            button("apply-placement", "Move clip", disabled, palette)
-                .w_full()
-                .on_press(State::apply_placement),
+            button(
+                "apply-placement",
+                "Move clip",
+                disabled
+                    || (state.target_track.text.trim().parse::<u64>() == Ok(clip.track_id)
+                        && state.timeline_start.text.trim().parse::<u64>() == Ok(clip.start_ms)),
+                palette,
+            )
+            .w_full()
+            .on_press(State::apply_placement),
         );
     if project
         .tracks
@@ -1135,6 +1127,14 @@ mod tests {
             Some(ClipInspectorMode::Timing)
         );
         assert!(rt.find("source-in").is_some());
+        assert!(rt.find("apply-trim").is_some());
+        assert!(rt.find("target-track").is_none());
+        let (x, y) = rt.find("placement-target").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.064);
+        assert!(rt.find("placement-track-options").is_some());
+        assert!(rt.find("target-track").is_none());
         assert!(rt.find("relink-media").is_some());
 
         let (x, y) = rt.find("clip-mode-audio").expect("audio mode is visible");
