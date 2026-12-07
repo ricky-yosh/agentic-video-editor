@@ -25,7 +25,7 @@ cargo run --locked -- add-clip "$demo/blue.mov"
 cargo run --locked -- timeline
 ```
 
-Open the Rune Cut workspace on the same socket. The welcome screen offers New, Open, recent projects, and manual project paths. A new empty project offers Add media in the viewer. Add video and audio tracks from
+Open the Rune Cut workspace on the same socket. Use Cmd/Ctrl+N for a new project, Cmd/Ctrl+O to open one, or Cmd/Ctrl+Shift+S to save a copy. The welcome screen also offers recent projects and manual project paths. A new empty project offers Add media in the viewer. Add video and audio tracks from
 the timeline toolbar, change stacking order in the inspector’s **Tracks** tab,
 or select a clip on the timeline to trim it and set its track and start. Use
 the inspector’s **Clips** tab to select clips by name and start time.
@@ -34,7 +34,7 @@ When a timeline/control has focus, Cmd/Ctrl+Z undoes and Cmd/Ctrl+Shift+Z
 redoes. Focus a clip to use Delete/Backspace to remove it or S to split;
 Left and Right step one output frame with a clip, ruler, or viewer focused.
 Space toggles rendered preview playback while the timeline or playable viewer has focus. Text editing and file dialogs retain their own keyboard behavior. Rune picks up
-CLI edits automatically, keeping selection and playhead within the same document. Use **Refresh** to request an immediate update.
+CLI edits automatically, keeping selection and playhead within the same document. Open **Inspector → Activity → Refresh timeline** to request an immediate update. A connection error puts the same action in the status bar.
 
 ```sh
 cargo run --locked --manifest-path frontend/Cargo.toml
