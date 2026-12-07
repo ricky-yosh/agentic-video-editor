@@ -364,6 +364,9 @@ impl State {
     pub(super) fn cancel_import(&mut self) {
         if !self.importer.committing && !self.media_dialog_open {
             self.importer.reset();
+            if let Some(snapshot) = &self.snapshot {
+                self.importer.sync_target(&snapshot.project);
+            }
         }
     }
     pub(super) fn stage_drop(&mut self, id: u64, paths: &[PathBuf]) {
@@ -1235,6 +1238,44 @@ mod tests {
         rt.state.cancel_import();
         rt.frame(0.016);
         assert!(!rt.state.importer.open);
+        drop(rt);
+        drop(editor);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cancelled_import_revalidates_removed_destination_for_next_add_media() {
+        let (mut state, root, editor) = fixture();
+        state.open_import(2);
+        assert_eq!(state.importer.target(), 2);
+        let mut rt = Runtime::new(
+            state,
+            crate::workspace::view,
+            (1200.0, 760.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+
+        // Simulate another client removing Audio 2 while this sheet remains open.
+        rt.update(|state, _| {
+            let snapshot = state.snapshot.as_mut().unwrap();
+            snapshot.project.tracks.retain(|track| track.id != 2);
+            snapshot.revision = "test-2".into();
+            state.importer.sync_target(&snapshot.project);
+        });
+        assert_eq!(
+            rt.state.importer.target(),
+            2,
+            "keep staged choice until close"
+        );
+        click(&mut rt, "cancel-import");
+        assert!(!rt.state.importer.open);
+        assert_eq!(rt.state.importer.target(), 1);
+
+        click(&mut rt, "import-media");
+        assert!(rt.state.importer.open);
+        assert_eq!(rt.state.importer.target(), 1);
+        assert!(rt.state.import_current());
         drop(rt);
         drop(editor);
         std::fs::remove_dir_all(root).unwrap();
