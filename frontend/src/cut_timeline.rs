@@ -1018,7 +1018,7 @@ fn clip_block(
         .key(format!("cut-clip-{id}"))
         .label(format!("Clip {id}, {name}"))
         .checked(selected)
-        .help("Drag to move · S split · Delete remove")
+        .help("Drag to move · ←/→ step a frame · S split · Delete remove")
         .on_key(move |state: &mut State, key, tx| state.clip_shortcut(id, key, tx))
         .focusable(true)
         .press_on_return()
@@ -1590,6 +1590,15 @@ mod tests {
         rt.pointer_up(x, y);
         rt.frame(0.016);
         rt.key(KeyEvent {
+            key: Key::Right,
+            mods: Mods::default(),
+        });
+        assert_eq!(
+            rt.state.playhead_ms(),
+            0,
+            "text editing keeps its arrow keys"
+        );
+        rt.key(KeyEvent {
             key: Key::Backspace,
             mods: Mods::default(),
         });
@@ -1611,6 +1620,14 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.016);
+        for (key, time) in [(Key::Right, 34), (Key::Right, 67), (Key::Left, 34)] {
+            rt.key(KeyEvent {
+                key,
+                mods: Mods::default(),
+            });
+            rt.frame(0.016);
+            assert_eq!(rt.state.playhead_ms(), time);
+        }
         rt.key(KeyEvent {
             key: Key::Backspace,
             mods: Mods::default(),

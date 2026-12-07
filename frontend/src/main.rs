@@ -77,6 +77,7 @@ struct State {
     refresh_required: bool,
     notice: Option<String>,
     selected: Option<u64>,
+    clip_inspector_mode: Option<tracks::ClipInspectorMode>,
     clip_drag: Option<cut_timeline::ClipDrag>,
     gain_drag: Option<cut_timeline::GainDrag>,
     waveforms: waveform::Waveforms,
@@ -122,6 +123,7 @@ impl State {
             refresh_required: false,
             notice: None,
             selected: None,
+            clip_inspector_mode: None,
             clip_drag: None,
             gain_drag: None,
             waveforms: waveform::Waveforms::default(),
@@ -286,27 +288,46 @@ impl State {
     }
 
     fn timeline_playback_shortcut(&mut self, key: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
-        if key.mods.cmd
-            || key.mods.ctrl
-            || key.mods.alt
-            || key.mods.logo
-            || key.mods.shift
-            || !matches!(&key.key, rune::Key::Text(text) if text == " ")
-        {
+        if key.mods.cmd || key.mods.ctrl || key.mods.alt || key.mods.logo || key.mods.shift {
             return false;
         }
-        if !tx.key_repeat()
-            && !self.busy
+        let available = !self.busy
             && !self.refresh_required
+            && !self.importer.open
             && !self.document_dialog_open
             && !self.media_dialog_open
-            && !self.export.choosing()
-        {
-            if self.preview.can_playback() {
-                self.preview.toggle_playback();
-            } else {
-                self.notice = Some("Render a preview before playing.".into());
+            && !self.export.choosing();
+        match &key.key {
+            rune::Key::Left | rune::Key::Right => {
+                // Leave arrows to sliders, text fields and other native controls.
+                let frame_focus = tx.focused().is_some_and(|key| {
+                    key == "preview-stage" || key == "cut-ruler" || key.starts_with("cut-clip-")
+                });
+                if !frame_focus {
+                    return false;
+                }
+                if available {
+                    self.step_playhead(if key.key == rune::Key::Left { -1 } else { 1 });
+                    tx.scroll_into_view_in("cut-horizontal-scroll", "cut-playhead");
+                }
             }
+            rune::Key::Text(text) if text == " " => {
+                if available && !tx.key_repeat() {
+                    if self.preview.can_playback() {
+                        self.preview.toggle_playback();
+                    } else if self.preview.fallback_available() {
+                        self.notice = Some(
+                            "Playback is unavailable here. Use Open in player to view this render."
+                                .into(),
+                        );
+                    } else if self.preview.rendering() {
+                        self.notice = Some("The preview is still rendering.".into());
+                    } else {
+                        self.notice = Some("Render a preview before playing.".into());
+                    }
+                }
+            }
+            _ => return false,
         }
         true
     }
@@ -584,9 +605,11 @@ impl State {
                 if revision_changed && !project_changed {
                     if let Some(activity) = activity.clone() {
                         self.activity.push_front(activity);
-                    } else if refreshed {
-                        self.activity
-                            .push_front("Timeline synced from another client".into());
+                    } else if let Some(previous) = self.snapshot.as_ref().filter(|_| refreshed) {
+                        self.activity.push_front(workspace::synced_edit_summary(
+                            &previous.project,
+                            &snapshot.project,
+                        ));
                     }
                     self.activity.truncate(20);
                 }
@@ -884,7 +907,10 @@ fn main() {
         state.refresh_required |= state.preview.needs_refresh();
         let export_changed = state.export.poll(tx);
         let mut keys = state.importer.thumbnail_keys();
-        if let Some(key) = state.preview.thumbnail_key() {
+        if let Some(key) = state
+            .preview
+            .thumbnail_key(state.playhead_ms(), state.timeline_duration_ms())
+        {
             keys.insert(0, key);
         }
         let thumbnail_changed = state.thumbnails.poll(
@@ -906,7 +932,15 @@ fn main() {
     #[cfg(target_os = "macos")]
     let app = app.titlebar(rune::Titlebar::new(workspace::HEADER_HEIGHT));
     app.settle_ready(HEADLESS_SETTLE_LIMIT, |state| {
-        !state.busy && state.preview.settled() && state.export.settled() && state.importer.settled()
+        !state.busy
+            && state.preview.settled()
+            && state.export.settled()
+            && state.importer.settled()
+            && state.preview.fallback_thumbnail_settled(
+                state.playhead_ms(),
+                state.timeline_duration_ms(),
+                &state.thumbnails,
+            )
     })
     .run();
 }
@@ -1061,6 +1095,7 @@ mod sync_tests {
         assert_eq!(state.selected, Some(1));
         assert_eq!(state.cursor_ms, 200);
         assert_eq!(state.source_in.text, "100");
+        assert_eq!(state.activity[0], "Another client · tracks changed");
         assert!(
             state
                 .activity
@@ -1071,6 +1106,7 @@ mod sync_tests {
         state.apply_timeline_result(Ok(Some(snapshot(edited.clone(), "test-3", "doc-1"))), true);
         assert_eq!(state.selected, Some(1));
         assert_eq!(state.source_in.text, "50");
+        assert_eq!(state.activity[0], "Another client · 1 clip changed");
         assert!(
             state
                 .notice

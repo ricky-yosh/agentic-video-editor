@@ -77,6 +77,22 @@ impl Export {
             });
     }
 
+    fn reveal_output(&mut self, tx: &mut Tx, key_repeat: bool) -> Result<(), String> {
+        if key_repeat {
+            return Ok(());
+        }
+        let Some(output) = self
+            .job
+            .as_ref()
+            .filter(|job| job.kind == JobKind::Export && job.state == JobState::Succeeded)
+            .and_then(|job| job.output.as_ref())
+        else {
+            return Ok(());
+        };
+        tx.reveal_path(output).map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
     fn cancel(&mut self) {
         if self.phase != Phase::Running {
             return;
@@ -324,6 +340,7 @@ pub(super) fn view(state: &State, palette: &Theme) -> El {
                     .w(240.0)
                     .h(6.0)
                     .radius(3.0)
+                    .key("export-progress-bar")
                     .fill(palette.control_track)
                     .child(
                         rune::el()
@@ -339,15 +356,41 @@ pub(super) fn view(state: &State, palette: &Theme) -> El {
             panel = panel.child(message("export-job-error", error, palette));
         }
         if let Some(output) = &job.output {
-            panel = panel.child(
-                text(format!("Saved to {}", output.display()))
-                    .key("export-output")
-                    .w_full()
-                    .wrap_anywhere()
-                    .selectable(true)
-                    .font(type_::BODY)
-                    .color(palette.text),
-            );
+            let mut output_row = row()
+                .key("export-output-row")
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    text(format!("Saved to {}", output.display()))
+                        .key("export-output")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap_anywhere()
+                        .selectable(true)
+                        .font(type_::BODY)
+                        .color(palette.text),
+                );
+            if job.state == JobState::Succeeded {
+                let label = if cfg!(target_os = "macos") {
+                    "Show in Finder"
+                } else {
+                    "Show in folder"
+                };
+                output_row = output_row.child(
+                    button("reveal-export-output", label, false, palette)
+                        .label(format!("{label}: {}", output.display()))
+                        .help(output.display().to_string())
+                        .on_press_tx(|state: &mut State, tx| {
+                            let key_repeat = tx.key_repeat();
+                            if let Err(error) = state.export.reveal_output(tx, key_repeat) {
+                                state.notice =
+                                    Some(format!("Could not show exported file: {error}"));
+                            }
+                        }),
+                );
+            }
+            panel = panel.child(output_row);
         }
         panel = panel.child(message(
             "export-job",
@@ -495,6 +538,58 @@ mod tests {
         drop(rt);
         drop(editor);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reveal_uses_successful_job_output_per_activation_and_ignores_destination_draft() {
+        use rune::{Env, Runtime};
+        let job_output = PathBuf::from("/tmp/completed.mp4");
+        let mut complete = job(JobState::Succeeded);
+        complete.output = Some(job_output.clone());
+        let mut state = State::new();
+        state.export.job = Some(complete);
+        state.export.path = Some(PathBuf::from("/tmp/editable-destination.mp4"));
+        let mut rt = Runtime::new(
+            state,
+            |state: &State, _: &mut rune::Cx<State>| super::view(state, &rune::tok::theme(true)),
+            (600.0, 500.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("reveal-export-output").is_some());
+        rt.update(|state, tx| {
+            state.export.reveal_output(tx, true).unwrap();
+            state.export.reveal_output(tx, false).unwrap();
+            state.export.reveal_output(tx, false).unwrap();
+        });
+        assert_eq!(
+            rt.take_path_requests(),
+            [
+                rune::PathRequest {
+                    path: job_output.clone(),
+                    action: rune::PathAction::Reveal,
+                },
+                rune::PathRequest {
+                    path: job_output,
+                    action: rune::PathAction::Reveal,
+                }
+            ]
+        );
+
+        let mut failed = job(JobState::Failed);
+        failed.output = Some(PathBuf::from("/tmp/partial.mp4"));
+        let mut state = State::new();
+        state.export.job = Some(failed);
+        let mut rt = Runtime::new(
+            state,
+            |state: &State, _: &mut rune::Cx<State>| super::view(state, &rune::tok::theme(true)),
+            (600.0, 500.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("reveal-export-output").is_none());
+        rt.update(|state, tx| state.export.reveal_output(tx, false).unwrap());
+        assert!(rt.take_path_requests().is_empty());
     }
 
     #[test]

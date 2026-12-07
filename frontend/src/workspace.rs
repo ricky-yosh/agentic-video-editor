@@ -441,7 +441,13 @@ fn inspector(state: &State, width: f32, palette: &Theme) -> El {
         )
         .child(
             if matches!(state.panel, EditorPanel::Titles)
-                || (state.panel == EditorPanel::Clip && state.selected_clip().is_some())
+                || (state.panel == EditorPanel::Clip
+                    && state.selected_clip().is_some_and(|clip| {
+                        state.snapshot.as_ref().is_some_and(|snapshot| {
+                            tracks::effective_clip_inspector_mode(clip, &snapshot.project, state)
+                                == tracks::ClipInspectorMode::Timing
+                        })
+                    }))
             {
                 text("Scroll for more controls ↓")
                     .w_full()
@@ -548,6 +554,49 @@ fn footer(state: &State, palette: &Theme) -> El {
                 .font(type_::LABEL)
                 .color(palette.text_secondary),
         )
+}
+
+/// Describe the net change between observations, even when several agent edits
+/// landed between polls. The backend does not attribute edits to a named user.
+pub(super) fn synced_edit_summary(old: &ave::model::Project, new: &ave::model::Project) -> String {
+    let mut details = Vec::new();
+    if old.clips != new.clips {
+        let mut remaining: std::collections::HashMap<_, _> =
+            old.clips.iter().map(|clip| (clip.id, clip)).collect();
+        let (mut added, mut updated) = (0, 0);
+        for clip in &new.clips {
+            match remaining.remove(&clip.id) {
+                None => added += 1,
+                Some(previous) if previous != clip => updated += 1,
+                _ => {}
+            }
+        }
+        for (count, verb) in [
+            (added, "added"),
+            (updated, "changed"),
+            (remaining.len(), "removed"),
+        ] {
+            if count > 0 {
+                let noun = if count == 1 { "clip" } else { "clips" };
+                details.push(format!("{count} {noun} {verb}"));
+            }
+        }
+    }
+    for (changed, label) in [
+        (old.tracks != new.tracks, "tracks changed"),
+        (old.titles != new.titles, "titles changed"),
+        (old.transitions != new.transitions, "transitions changed"),
+        (old.settings != new.settings, "settings changed"),
+    ] {
+        if changed {
+            details.push(label.to_owned());
+        }
+    }
+    if details.is_empty() {
+        "Timeline synced from another client".into()
+    } else {
+        format!("Another client · {}", details.join(", "))
+    }
 }
 
 pub(super) fn edit_summary(edit: &TimelineEdit) -> String {

@@ -687,6 +687,7 @@ pub(super) fn overlay(state: &State, width: f32, height: f32, p: &Theme) -> El {
             let name = filename(&path);
             main = main.child(
                 row()
+                    .key(format!("used-source-row-{:?}", path))
                     .w_full()
                     .items_center()
                     .padding(8.0)
@@ -876,6 +877,7 @@ pub(super) fn overlay(state: &State, width: f32, height: f32, p: &Theme) -> El {
             }
             main = main.child(
                 row()
+                    .key(format!("staged-import-row-{:?}", r.path))
                     .w_full()
                     .items_center()
                     .gap(8.0)
@@ -989,6 +991,7 @@ pub(super) fn overlay(state: &State, width: f32, height: f32, p: &Theme) -> El {
     if !summary.is_empty() {
         foot = foot.child(
             text(summary)
+                .key("import-summary")
                 .role("status")
                 .font(type_::LABEL)
                 .color(p.text_secondary),
@@ -1000,6 +1003,7 @@ pub(super) fn overlay(state: &State, width: f32, height: f32, p: &Theme) -> El {
     if failed > 0 && !imp.checking && !imp.uncertain {
         foot = foot.child(
             text("Remove problem files or recheck before appending.")
+                .key("import-problems")
                 .font(type_::LABEL)
                 .color(p.text_secondary),
         );
@@ -1025,6 +1029,7 @@ pub(super) fn overlay(state: &State, width: f32, height: f32, p: &Theme) -> El {
     if !current && !imp.uncertain {
         foot = foot.child(
             text("Timeline changed. Review again.")
+                .key("import-stale-note")
                 .font(type_::LABEL)
                 .color(p.text_secondary),
         );
@@ -1082,6 +1087,7 @@ pub(super) fn overlay(state: &State, width: f32, height: f32, p: &Theme) -> El {
     }
     foot = foot.child(
         row()
+            .key("import-footer-actions")
             .w_full()
             .justify_end()
             .gap(8.0)

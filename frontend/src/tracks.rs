@@ -1,5 +1,12 @@
 //! Track controls and the selected clip inspector.
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ClipInspectorMode {
+    #[default]
+    Timing,
+    Audio,
+}
+
 use ave::model::{Clip, ClipEdge, Project, Track, TrackKind, TrackLayout};
 use ave::rpc::TimelineEdit;
 use rune::tok::{Theme, type_};
@@ -416,6 +423,11 @@ fn track_header(track: &Track, index: usize, count: usize, state: &State, palett
 
 pub(super) fn clip_controls(clip: &Clip, project: &Project, state: &State, palette: &Theme) -> El {
     let disabled = state.busy || state.refresh_required;
+    let audio_track = project
+        .tracks
+        .iter()
+        .any(|track| track.id == clip.track_id && track.kind == TrackKind::Audio);
+    let mode = effective_clip_inspector_mode(clip, project, state);
     let name = clip
         .path
         .file_name()
@@ -441,15 +453,10 @@ pub(super) fn clip_controls(clip: &Clip, project: &Project, state: &State, palet
             if attached == 1 { "" } else { "s" }
         )
     };
-    let mut content = col()
-        .key("clip-controls")
+    let header = col()
+        .key("clip-controls-header")
         .w_full()
-        .grow(1.0)
-        .min_h(0.0)
         .gap(7.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
         .child(
             text(name.as_ref())
                 .key("selected-clip-name")
@@ -469,19 +476,68 @@ pub(super) fn clip_controls(clip: &Clip, project: &Project, state: &State, palet
             .w_full()
             .font(type_::LABEL)
             .color(palette.text_secondary),
-        );
-    let mut audio_controls = col()
-        .w_full()
-        .gap(6.0)
-        .child(text("Audio").font(type_::SECTION).color(palette.text))
-        .child(
-            text(format!("Gain · {}%", clip.gain_percent))
-                .font(type_::LABEL)
-                .color(palette.text_secondary),
         )
         .child(
             row()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    crate::section_button(
+                        "clip-mode-timing",
+                        "Timing",
+                        mode == ClipInspectorMode::Timing,
+                        false,
+                        palette,
+                    )
+                    .grow(1.0)
+                    .checked(mode == ClipInspectorMode::Timing)
+                    .label("Show clip timing and media controls")
+                    .on_press(|state: &mut State| {
+                        state.clip_inspector_mode = Some(ClipInspectorMode::Timing)
+                    }),
+                )
+                .child(
+                    crate::section_button(
+                        "clip-mode-audio",
+                        "Audio",
+                        mode == ClipInspectorMode::Audio,
+                        false,
+                        palette,
+                    )
+                    .grow(1.0)
+                    .checked(mode == ClipInspectorMode::Audio)
+                    .label("Show clip audio and fade controls")
+                    .on_press(|state: &mut State| {
+                        state.clip_inspector_mode = Some(ClipInspectorMode::Audio)
+                    }),
+                ),
+        );
+    let mut content = col()
+        .key(match mode {
+            ClipInspectorMode::Timing => "clip-timing-controls",
+            ClipInspectorMode::Audio => "clip-audio-controls",
+        })
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(7.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+    let mut audio_controls = col()
+        .w_full()
+        .gap(6.0)
+        .child(
+            row()
+                .w_full()
+                .items_center()
                 .gap(4.0)
+                .child(
+                    text(format!("Gain {}%", clip.gain_percent))
+                        .grow(1.0)
+                        .font(type_::LABEL)
+                        .color(palette.text),
+                )
                 .child(
                     button(
                         "gain-down",
@@ -565,11 +621,7 @@ pub(super) fn clip_controls(clip: &Clip, project: &Project, state: &State, palet
                 }
             }),
         );
-    if project
-        .tracks
-        .iter()
-        .any(|track| track.id == clip.track_id && track.kind == TrackKind::Audio)
-    {
+    if audio_track {
         use ave::transition::TransitionKind;
         let clip_id = clip.id;
         for (label, kind) in [
@@ -605,13 +657,17 @@ pub(super) fn clip_controls(clip: &Clip, project: &Project, state: &State, palet
             });
         }
     }
-    let audio_track = project
-        .tracks
-        .iter()
-        .any(|track| track.id == clip.track_id && track.kind == TrackKind::Audio);
-    let mut audio_controls = Some(audio_controls);
-    if audio_track {
-        content = content.child(audio_controls.take().unwrap());
+    if mode == ClipInspectorMode::Audio {
+        return clip_inspector_root(
+            header,
+            content.child(audio_controls).child(clip_media_controls(
+                clip,
+                state,
+                disabled,
+                palette,
+                &remove_label,
+            )),
+        );
     }
     content = content
         .child(text("Source trim").font(type_::SECTION).color(palette.text))
@@ -762,21 +818,94 @@ pub(super) fn clip_controls(clip: &Clip, project: &Project, state: &State, palet
         .iter()
         .any(|track| track.id == clip.track_id && track.layout == TrackLayout::Ripple)
     {
-        content = content.child(ripple_controls(clip, project, disabled, palette));
+        content = content
+            .child(ripple_controls(clip, project, disabled, palette).key("clip-ripple-controls"));
     }
-    if let Some(audio_controls) = audio_controls {
-        content = content.child(audio_controls);
-    }
-    content = content.child(text("Media").font(type_::SECTION).color(palette.text))
-        .child(message("selected-clip-source", &clip.path.display().to_string(), palette))
-        .child(button("relink-media", "Relink media…", disabled || state.media_dialog_open || state.document_dialog_open || state.export.choosing(), palette)
-            .w_full().help("Choose a replacement local file. The timeline placement and trim remain unchanged.")
-            .on_press_tx({ let id = clip.id; move |state: &mut State, tx| state.relink_media(id, tx) }))
-        .child(button("remove-clip", &remove_label, disabled, palette)
-            .w_full().help("Remove this clip and its attached transitions. Source media stays on disk. Undo restores the clip.")
-            .on_press({ let clip_id = clip.id; move |state: &mut State| state.submit(TimelineEdit::RemoveClip { clip_id }) }))
-;
-    content
+    content = content.child(clip_media_controls(
+        clip,
+        state,
+        disabled,
+        palette,
+        &remove_label,
+    ));
+    clip_inspector_root(header, content)
+}
+
+fn clip_media_controls(
+    clip: &Clip,
+    state: &State,
+    disabled: bool,
+    palette: &Theme,
+    remove_label: &str,
+) -> El {
+    col()
+        .key("clip-media-controls")
+        .w_full()
+        .gap(6.0)
+        .child(text("Media").font(type_::SECTION).color(palette.text))
+        .child(message(
+            "selected-clip-source",
+            &clip.path.display().to_string(),
+            palette,
+        ))
+        .child(
+            button(
+                "relink-media",
+                "Relink media…",
+                disabled
+                    || state.media_dialog_open
+                    || state.document_dialog_open
+                    || state.export.choosing(),
+                palette,
+            )
+            .w_full()
+            .help("Choose a replacement local file. The timeline placement and trim remain unchanged.")
+            .on_press_tx({
+                let id = clip.id;
+                move |state: &mut State, tx| state.relink_media(id, tx)
+            }),
+        )
+        .child(
+            col()
+                .w_full()
+                .padding(8.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], palette.separator)
+                .child(
+                    button("remove-clip", remove_label, disabled, palette)
+                        .w_full()
+                        .help("Remove this clip and its attached transitions. Source media stays on disk. Undo restores the clip.")
+                        .on_press({ let clip_id = clip.id; move |state: &mut State| state.submit(TimelineEdit::RemoveClip { clip_id }) }),
+                ),
+        )
+}
+
+fn clip_inspector_root(header: El, body: El) -> El {
+    col()
+        .key("clip-controls")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(7.0)
+        .child(header)
+        .child(body)
+}
+
+pub(super) fn effective_clip_inspector_mode(
+    clip: &Clip,
+    project: &Project,
+    state: &State,
+) -> ClipInspectorMode {
+    state.clip_inspector_mode.unwrap_or_else(|| {
+        if project
+            .tracks
+            .iter()
+            .any(|track| track.id == clip.track_id && track.kind == TrackKind::Audio)
+        {
+            ClipInspectorMode::Audio
+        } else {
+            ClipInspectorMode::Timing
+        }
+    })
 }
 
 fn placement_track_field(state: &State, project: &Project, disabled: bool, palette: &Theme) -> El {
@@ -930,6 +1059,107 @@ mod tests {
         assert!(rt.file_dialog().is_none());
         assert!(!rt.state.busy);
         assert!(!rt.state.media_dialog_open);
+        drop(rt);
+        drop(editor);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clip_inspector_switches_to_audio_and_keeps_clip_actions_available() {
+        let root = std::env::temp_dir().join(format!(
+            "ave-clip-inspector-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("project.ave.json");
+        let mut editor = Editor::default();
+        let mut project = editor.create(&path).unwrap();
+        project.tracks.push(Track {
+            id: 2,
+            kind: TrackKind::Audio,
+            layout: TrackLayout::Positioned,
+            muted: false,
+        });
+        for id in 1..=2 {
+            project.clips.push(Clip {
+                id,
+                track_id: if id == 1 { 2 } else { 1 },
+                path: root.join(format!("source-{id}.mp4")),
+                start_ms: (id - 1) * 1_000,
+                duration_ms: 1_000,
+                source_in_ms: 0,
+                source_out_ms: 1_000,
+                media_duration_ms: 1_000,
+                gain_percent: 100,
+                muted: false,
+            });
+        }
+        let mut state = State::new();
+        state.client = ave::rpc::Client::new(root.join("inspector-test.sock"));
+        state.selected = Some(1);
+        state.snapshot = Some(TimelineSnapshot {
+            project,
+            path: Some(path),
+            document_id: Some("test-document".into()),
+            revision: "test-1".into(),
+            can_undo: false,
+            can_redo: false,
+        });
+        fn view(state: &State, _: &mut Cx<State>) -> El {
+            let project = &state.snapshot.as_ref().unwrap().project;
+            clip_controls(
+                project
+                    .clips
+                    .iter()
+                    .find(|clip| clip.id == state.selected.unwrap())
+                    .unwrap(),
+                project,
+                state,
+                &rune::tok::theme(true),
+            )
+        }
+        let mut rt = Runtime::new(state, view, (320.0, 640.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("gain-up").is_some(), "audio clips open on Audio");
+        assert!(rt.find("audio-fade-Fade in").is_some());
+        let (x, y) = rt.find("clip-mode-timing").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.016);
+        assert_eq!(
+            rt.state.clip_inspector_mode,
+            Some(ClipInspectorMode::Timing)
+        );
+        assert!(rt.find("source-in").is_some());
+        assert!(rt.find("relink-media").is_some());
+
+        let (x, y) = rt.find("clip-mode-audio").expect("audio mode is visible");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.032);
+        assert_eq!(rt.state.clip_inspector_mode, Some(ClipInspectorMode::Audio));
+        assert!(rt.find("gain-up").is_some());
+        assert!(rt.find("clip-mute").is_some());
+        assert!(rt.find("audio-fade-Fade in").is_some());
+        assert!(rt.find("source-in").is_none());
+        assert!(rt.find("relink-media").is_some());
+        assert!(rt.find("remove-clip").is_some());
+
+        // The selected object can change without losing the explicit inspector mode.
+        rt.state.selected = Some(2);
+        rt.frame(0.048);
+        assert_eq!(rt.state.clip_inspector_mode, Some(ClipInspectorMode::Audio));
+        let (x, y) = rt.find("gain-up").expect("gain action remains reachable");
+        assert!(y < 640.0, "gain action is in the initial viewport");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.064);
+        assert!(rt.state.busy, "gain click submits an edit");
+
         drop(rt);
         drop(editor);
         std::fs::remove_dir_all(root).unwrap();
