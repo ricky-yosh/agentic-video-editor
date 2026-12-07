@@ -59,7 +59,14 @@ pub(super) fn view(state: &State, cx: &mut Cx<State>) -> El {
         } else {
             340.0
         };
-        natural.max(target).clamp(150.0, max)
+        // At minimum height an empty lane area can crowd the inspector's actions
+        // out of view. Reserve room for the upper pane before adding spare lanes.
+        let preferred = if inspector_open {
+            target.min((height - HEADER_HEIGHT - 26.0 - 320.0).max(0.0))
+        } else {
+            target
+        };
+        natural.max(preferred).clamp(150.0, max)
     });
     let viewer_width = (width - editor_width).max(0.0);
     let mut upper = row().key("cut-upper").w_full().grow(1.0).min_h(0.0).child(
@@ -432,14 +439,13 @@ fn inspector(state: &State, width: f32, palette: &Theme) -> El {
                 .child(content),
         )
         .child(
-            if matches!(state.panel, EditorPanel::Titles)
-                || (state.panel == EditorPanel::Clip
-                    && state.selected_clip().is_some_and(|clip| {
-                        state.snapshot.as_ref().is_some_and(|snapshot| {
-                            tracks::effective_clip_inspector_mode(clip, &snapshot.project, state)
-                                == tracks::ClipInspectorMode::Timing
-                        })
-                    }))
+            if state.panel == EditorPanel::Clip
+                && state.selected_clip().is_some_and(|clip| {
+                    state.snapshot.as_ref().is_some_and(|snapshot| {
+                        tracks::effective_clip_inspector_mode(clip, &snapshot.project, state)
+                            == tracks::ClipInspectorMode::Timing
+                    })
+                })
             {
                 text("Scroll for more controls ↓")
                     .w_full()

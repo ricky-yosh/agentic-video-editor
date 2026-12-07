@@ -77,7 +77,6 @@ impl State {
 
 pub(super) fn toolbar(state: &State, palette: &Theme, width: f32) -> El {
     let disabled = state.busy || state.refresh_required;
-    let compact = width < 850.0;
     let destination = crate::importer::track_name(state, state.importer.target());
     let import_label = format!("Add media to {destination}…");
     row()
@@ -94,7 +93,7 @@ pub(super) fn toolbar(state: &State, palette: &Theme, width: f32) -> El {
                 .gap(4.0)
                 .items_center()
                 .child(
-                    text(if compact { "Zoom" } else { "Timeline" })
+                    text("Timeline")
                         .role("heading")
                         .font(type_::SECTION)
                         .color(palette.text),
@@ -169,36 +168,26 @@ pub(super) fn toolbar(state: &State, palette: &Theme, width: f32) -> El {
                     .on_press_tx(State::import_media),
                 )
                 .child(
-                    button(
-                        "add-video-track",
-                        if compact { "+ Video" } else { "+ Video track" },
-                        disabled,
-                        palette,
-                    )
-                    .h(28.0)
-                    .px(8.0)
-                    .label("Add video track")
-                    .on_press(|state: &mut State| {
-                        state.submit(TimelineEdit::AddTrack {
-                            kind: TrackKind::Video,
-                        })
-                    }),
+                    button("add-video-track", "+ Video track", disabled, palette)
+                        .h(28.0)
+                        .px(8.0)
+                        .label("Add video track")
+                        .on_press(|state: &mut State| {
+                            state.submit(TimelineEdit::AddTrack {
+                                kind: TrackKind::Video,
+                            })
+                        }),
                 )
                 .child(
-                    button(
-                        "add-audio-track",
-                        if compact { "+ Audio" } else { "+ Audio track" },
-                        disabled,
-                        palette,
-                    )
-                    .h(28.0)
-                    .px(8.0)
-                    .label("Add audio track")
-                    .on_press(|state: &mut State| {
-                        state.submit(TimelineEdit::AddTrack {
-                            kind: TrackKind::Audio,
-                        })
-                    }),
+                    button("add-audio-track", "+ Audio track", disabled, palette)
+                        .h(28.0)
+                        .px(8.0)
+                        .label("Add audio track")
+                        .on_press(|state: &mut State| {
+                            state.submit(TimelineEdit::AddTrack {
+                                kind: TrackKind::Audio,
+                            })
+                        }),
                 ),
         )
 }
